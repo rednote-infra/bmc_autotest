@@ -12,6 +12,10 @@ BMC Web一键日志收集（Web_012）
             触发采集 → 轮询任务 → 下载文件，并校验下载文件存在且非空后才判 PASS。
             reuse_existing=False 确保每次触发新采集（验证完整链路而非复用旧包）。
 RDSV_BMC_131 - 验证一键日志收集与下载功能（不验证浏览器页面交互）
+2026/12/17: SDK 1.4.0 起支持 oem_vendor；按配置的 OemVendorRoutes 为未识别的
+            OEM 贴牌机显式选择已验证的厂商策略（YLX Y742 -> smoothcompute）。
+            显式 OEM 路径走基于任务 URI 的直接轮询，绕开 SDK 1.4.0 枚举
+            TaskCollection 时对仅含链接的成员做 TaskState 强校验的回归。
 
 Usage: python3 bmc/web/web_012_one_click_log.py -i <bmc_ip> -u <user> -p <pass>
 """
@@ -19,6 +23,10 @@ import os, sys, time, traceback
 sys.path.append(os.path.join(os.path.dirname(__file__), "../.."))
 from func.common_function import CommonFunction
 from func.bmc_web_test_base import BmcWebTestBase
+from func.oem_log_support import (
+    collect_and_download_with_direct_task_polling,
+    resolve_oem_vendor,
+)
 from redfish_sdk import RedfishClient
 
 
@@ -28,18 +36,42 @@ class WebOneClickLog(BmcWebTestBase):
 
     def _load_extra_config(self, conf: dict) -> None:
         self.conf = conf
+        self.OEM_VENDOR_ROUTES = conf.get('OemVendorRoutes') or []
+
+    def _resolve_oem_vendor(self):
+        """只读探测 System 身份；命中配置路由才显式指定 SDK OEM 策略。"""
+        if not self.OEM_VENDOR_ROUTES:
+            return None
+        with RedfishClient(self.BMC_IP, self.USERNAME, self.PASSWORD,
+                          read_timeout=self.TIMEOUT) as probe:
+            system = probe.get_system()
+            manufacturer = (system.manufacturer or '').strip()
+            model = (system.model or '').strip()
+        vendor = resolve_oem_vendor(manufacturer, model, self.OEM_VENDOR_ROUTES)
+        CommonFunction.print_log('INFO',
+            f'设备身份 Manufacturer={manufacturer!r} Model={model!r}，'
+            f'SDK 显式 OEM 策略={vendor or "未指定（使用 SDK 自动识别）"}')
+        return vendor
 
     def run(self):
         test = CommonFunction()
         steps = [];  all_pass = True
         try:
-            # 由 SDK 识别厂商并处理采集参数、任务等待及下载；每次触发新采集。
+            # 显式路由处理贴牌机；未配置路由的机型仍由 SDK 自动识别。每次触发新采集。
+            oem_vendor = self._resolve_oem_vendor()
+            output_path = os.path.join(self.LOG_DIR, 'diagnostic_bundle.tar')
+            client_kwargs = {'oem_vendor': oem_vendor} if oem_vendor else {}
             with RedfishClient(self.BMC_IP, self.USERNAME, self.PASSWORD,
-                               read_timeout=self.TIMEOUT) as client:
-                saved_path = client.collect_and_download_diagnostic_data(
-                    output_path=os.path.join(self.LOG_DIR, 'diagnostic_bundle.tar'),
-                    reuse_existing=False,
-                )
+                               read_timeout=self.TIMEOUT, **client_kwargs) as client:
+                if oem_vendor:
+                    # SDK 1.4.0/1.4.1 均兼容：trigger 后用任务 URI 直接轮询再下载。
+                    saved_path = collect_and_download_with_direct_task_polling(
+                        client, output_path)
+                else:
+                    saved_path = client.collect_and_download_diagnostic_data(
+                        output_path=output_path,
+                        reuse_existing=False,
+                    )
                 if not os.path.isfile(saved_path) or os.path.getsize(saved_path) == 0:
                     raise RuntimeError(f'下载的日志文件不存在或为空：{saved_path}')
                 file_size = os.path.getsize(saved_path)
