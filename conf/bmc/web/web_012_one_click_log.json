@@ -14,6 +14,14 @@
             200,
             202,
             204
+        ],
+        "_comment_OemVendorRoutes": "仅对实测兼容的整机身份显式指定 SDK oem_vendor（需 SDK >=1.4.0）；未命中时仍由 SDK 自动识别。YLX Y742 固件 0.80.2 实测走 smoothcompute 的 DiagnosticService OEM 黑盒链路；不要仅凭 Manufacturer 扩大到未验证型号。",
+        "OemVendorRoutes": [
+            {
+                "Manufacturer": "YLX",
+                "Models": ["Y742"],
+                "Vendor": "smoothcompute"
+            }
         ]
     }
 }
