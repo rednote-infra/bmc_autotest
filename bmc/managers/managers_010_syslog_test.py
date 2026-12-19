@@ -31,8 +31,7 @@ class Managers010SyslogTest(BmcTestBase):
     - 验证 SyslogServers 条目结构完整
     - 切换 ServiceEnabled（禁用→验证→启用→验证→恢复）
 
-    注意：部分 BMC 不支持通过 Redfish PATCH 修改 SyslogServers 配置
-    （如 LogType 字段校验 bug），服务器地址配置仅做只读验证。
+    仅在单独启用请求失败时携带服务器 1 配置重试，并在结束时回写原配置。
     """
 
     def __init__(self, case: str):
@@ -99,8 +98,27 @@ class Managers010SyslogTest(BmcTestBase):
 
             # 4. 启用 Syslog 服务
             test.print_log("INFO", "启用 Syslog 服务...")
+            restore_payload = {"ServiceEnabled": original_enabled}
             try:
-                self.client.patch(syslog_data.odata_id, {"ServiceEnabled": True})
+                try:
+                    self.client.patch(syslog_data.odata_id, {"ServiceEnabled": True})
+                except RedfishException as exc:
+                    test.print_log("INFO", f"单独启用 Syslog 失败，携带服务器 1 配置重试: {exc}")
+                    restore_payload["SyslogServers"] = [{
+                        "MemberId": "1",
+                        "Enabled": srv.enabled,
+                        "Address": srv.address,
+                        "Port": srv.port,
+                    } for srv in original_servers if str(srv.member_id) == "1"]
+                    self.client.patch(syslog_data.odata_id, {
+                        "ServiceEnabled": True,
+                        "SyslogServers": [{
+                            "MemberId": "1",
+                            "Enabled": True,
+                            "Address": "192.0.2.1",
+                            "Port": 514,
+                        }],
+                    })
                 time.sleep(2)
                 syslog_data = self.client.get_syslog_service()
                 enabled = syslog_data.service_enabled
@@ -113,7 +131,7 @@ class Managers010SyslogTest(BmcTestBase):
             # 5. 恢复原始配置
             test.print_log("INFO", f"恢复原始 ServiceEnabled={original_enabled}...")
             try:
-                self.client.patch(syslog_data.odata_id, {"ServiceEnabled": original_enabled})
+                self.client.patch(syslog_data.odata_id, restore_payload)
                 time.sleep(1)
                 syslog_data = self.client.get_syslog_service()
                 restored = syslog_data.service_enabled

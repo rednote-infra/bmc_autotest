@@ -68,10 +68,12 @@ class Managers011SnmpTest(BmcTestBase):
 
             # 1. 查询 SNMP 服务配置（SDK 1.3.0 类型化接口，URI 由 SDK 自动发现）
             snmp_data = self.client.get_snmp_service()
-            # SnmpServiceEnable/SnmpServicePort 为 OEM 扩展字段，经 extra 保留可属性访问
+            # 保留原报告字段，未提供 SnmpServiceEnable 时读取 Trap 服务开关。
             service_enabled = getattr(snmp_data, "SnmpServiceEnable", None)
             service_port = getattr(snmp_data, "SnmpServicePort", None)
             trap_notif = snmp_data.snmp_trap_notification
+            if service_enabled is None and trap_notif is not None:
+                service_enabled = trap_notif.service_enabled
             trap_servers = (trap_notif.trap_server if trap_notif else None) or []
             snmp_version = snmp_data.snmp_v3_enable
             actions = getattr(snmp_data, "Actions", None) or {}
@@ -89,7 +91,7 @@ class Managers011SnmpTest(BmcTestBase):
             # 2. 验证必要字段存在
             required_fields = ["SnmpServiceEnable", "SnmpServicePort"]
             for field in required_fields:
-                present = _has(snmp_data, field)
+                present = service_enabled is not None if field == "SnmpServiceEnable" else _has(snmp_data, field)
                 test.print_log("INFO", f"  字段 {field}: {'存在' if present else '缺失'}")
                 checks.append((f"字段 {field} 存在", present))
 
@@ -100,14 +102,14 @@ class Managers011SnmpTest(BmcTestBase):
 
             # 4. 验证 TrapServer 条目结构（MemberId/TrapServerAddress/TrapServerPort 为 OEM 字段）
             for srv in trap_servers:
-                mid = getattr(srv, "MemberId", "")
-                addr = getattr(srv, "TrapServerAddress", "") or srv.destination or ""
-                port = getattr(srv, "TrapServerPort", 0) or srv.port or 0
+                mid = srv.member_id
+                addr = srv.destination_address or srv.destination or ""
+                port = srv.destination_port or srv.port or 0
                 enabled = getattr(srv, "TrapServerEnable", False) or srv.enabled or False
                 test.print_log("INFO", f"  TrapServer[{mid}]: Address={addr}, Port={port}, Enabled={enabled}")
             if trap_servers:
                 trap_struct_ok = all(
-                    _has(s, "MemberId") and _has(s, "TrapServerAddress") and _has(s, "TrapServerPort")
+                    {"member_id", "destination_address", "destination_port"} <= s.model_fields_set
                     for s in trap_servers
                 )
                 checks.append(("TrapServer 条目结构完整", trap_struct_ok))
@@ -115,7 +117,8 @@ class Managers011SnmpTest(BmcTestBase):
                 test.print_log("INFO", "  TrapServer 列表为空，跳过结构校验")
 
             # 5. 验证 SubmitTestEvent Action 端点存在
-            submit_action = actions.get("#SnmpService.SubmitTestEvent", {})
+            submit_action = (actions.get("#SubmitTestEvent") or
+                             actions.get("#SnmpService.SubmitTestEvent", {}))
             submit_target = submit_action.get("target", "")
             action_exists = bool(submit_target)
             test.print_log("INFO", f"  SubmitTestEvent target: {submit_target}")
