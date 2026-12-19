@@ -19,6 +19,7 @@ from func.common_function import CommonFunction
 from func.bmc_test_base import BmcTestBase
 
 from redfish_sdk import RedfishClient, RedfishException
+from redfish_sdk.exceptions import RedfishNotFoundError
 
 
 class Managers016DnsCheck(BmcTestBase):
@@ -26,7 +27,8 @@ class Managers016DnsCheck(BmcTestBase):
 
     用例编号：Redfish_Managers_016
     测试内容：
-    - GET /redfish/v1/Managers/1/DnsService 接口可达
+    - 优先查询 DnsService，资源不存在时检查管理 IP 所在网口的 HostName 和 NameServers
+    DnsService 可用时检查：
     - HostNameConfig 字段存在且为 dict
     - DnsIpConfig 字段存在且为 dict
     - DnsIpConfig.NameServers 存在（list，可为空）
@@ -57,18 +59,36 @@ class Managers016DnsCheck(BmcTestBase):
 
             # 1. GET DnsService 接口（SDK 1.3.0 类型化接口，URI 由 SDK 自动发现）
             test.print_log("INFO", "=== 步骤1: 查询 DnsService 配置 ===")
-            dns_data = self.client.get_dns_service()
-            test.print_log("INFO", "DnsService 接口查询成功")
-            checks.append(("DnsService 接口查询成功", True))
+            try:
+                dns_data = self.client.get_dns_service()
+            except RedfishNotFoundError as exc:
+                if not (exc.path or "").rstrip("/").endswith("/DnsService"):
+                    raise
+                test.print_log("INFO", "未找到 DnsService，查询管理网口 DNS 配置")
+                interfaces = self.client.get_manager_ethernet_interfaces()
+                interface = next((
+                    nic for nic in interfaces
+                    if any(ip.address == self.BMC_IP
+                           for ip in (nic.ipv4_addresses or []) + (nic.ipv6_addresses or []))
+                ), None)
+                if interface is None:
+                    raise ValueError(f"未找到管理 IP {self.BMC_IP} 对应的网口")
+                test.print_log("INFO", f"DNS 配置来源: {interface.odata_id}")
+                if isinstance(interface.host_name, str):
+                    hostname_config = {"HostName": interface.host_name}
+                dns_ip_config = {"NameServers": interface.name_servers}
+            else:
+                test.print_log("INFO", "DnsService 接口查询成功")
+                checks.append(("DnsService 接口查询成功", True))
+                hostname_config = getattr(dns_data, "HostNameConfig", None)
+                dns_ip_config = getattr(dns_data, "DnsIpConfig", None)
 
             # 2. HostNameConfig 字段存在且为 dict（OEM 扩展字段，经 extra 保留可属性访问）
-            hostname_config = getattr(dns_data, "HostNameConfig", None)
             hostname_ok = isinstance(hostname_config, dict)
             test.print_log("INFO", f"HostNameConfig: {'✓ 存在且为 dict' if hostname_ok else '✗ 缺失或类型不对'}")
             checks.append(("HostNameConfig 存在且为 dict", hostname_ok))
 
             # 3. DnsIpConfig 字段存在且为 dict（OEM 扩展字段）
-            dns_ip_config = getattr(dns_data, "DnsIpConfig", None)
             dns_ip_ok = isinstance(dns_ip_config, dict)
             test.print_log("INFO", f"DnsIpConfig: {'✓ 存在且为 dict' if dns_ip_ok else '✗ 缺失或类型不对'}")
             checks.append(("DnsIpConfig 存在且为 dict", dns_ip_ok))

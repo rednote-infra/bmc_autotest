@@ -64,7 +64,9 @@ class Managers024SnmpTrapTest(BmcTestBase):
             svc_enabled  = getattr(snmp_data, "SnmpServiceEnable", None)
             svc_port     = getattr(snmp_data, "SnmpServicePort", None)
             trap_notify  = snmp_data.snmp_trap_notification
-            trap_enabled = getattr(trap_notify, "snmpTrapEnable", None) if trap_notify else None
+            trap_enabled = trap_notify.service_enabled if trap_notify else None
+            if svc_enabled is None:
+                svc_enabled = trap_enabled
             trap_servers = (trap_notify.trap_server if trap_notify else None) or []
             trap_version = trap_notify.trap_version if trap_notify else None
 
@@ -104,7 +106,8 @@ class Managers024SnmpTrapTest(BmcTestBase):
                 first = active_servers[0]
                 member_id = getattr(first, "MemberId", None) or first.id or "1"
                 actions = getattr(snmp_data, "Actions", None) or {}
-                submit_action = actions.get("#SnmpService.SubmitTestEvent", {})
+                submit_action = (actions.get("#SubmitTestEvent") or
+                                 actions.get("#SnmpService.SubmitTestEvent", {}))
                 submit_target = submit_action.get("target", "") if isinstance(submit_action, dict) else ""
                 if not submit_target:
                     raise RedfishException("SnmpService 响应中无 #SnmpService.SubmitTestEvent target")
