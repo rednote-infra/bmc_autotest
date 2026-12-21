@@ -10,7 +10,7 @@ Update:
 测试内容：
   1. 查询 VNC 服务当前配置，记录原始值
   2. 修改 SessionTimeoutMinutes（原值 ±5min 切换），验证生效
-  3. 修改 SessionMode（在 Share/Private 间切换），验证生效
+  3. 提供 SessionMode 时修改会话模式（在 Share/Private 间切换），验证生效
   4. 恢复原始配置，验证恢复成功
 
 PASS 标准：
@@ -65,6 +65,7 @@ class Managers022VncConfigTest(BmcTestBase):
         final  = "FAIL"
         orig_timeout = None
         orig_mode    = None
+        valid_timeout = False
 
         try:
             self.client = RedfishClient(
@@ -74,11 +75,10 @@ class Managers022VncConfigTest(BmcTestBase):
             # ── 1. 查询初始配置（SDK 1.3.0 类型化接口，URI 由 SDK 自动发现）──
             vnc_data = self.client.get_vnc_service()
             vnc_uri = vnc_data.odata_id
-            # SessionTimeoutMinutes/SessionMode 等为 OEM 扩展字段，经 extra 保留可属性访问
-            orig_timeout = getattr(vnc_data, "SessionTimeoutMinutes", None)
-            orig_mode    = getattr(vnc_data, "SessionMode", None)
-            ssl_enabled  = getattr(vnc_data, "SSLEncryptionEnabled", None)
-            max_sessions = getattr(vnc_data, "MaximumNumberOfSessions", None)
+            orig_timeout = vnc_data.session_timeout_minutes
+            orig_mode    = vnc_data.session_mode
+            ssl_enabled  = vnc_data.ssl_encryption_enabled
+            max_sessions = vnc_data.maximum_number_of_sessions
             password_set = getattr(vnc_data, "Password", None)
 
             test.print_log("INFO",
@@ -92,23 +92,27 @@ class Managers022VncConfigTest(BmcTestBase):
             }
 
             # 基础字段校验
-            checks.append(("SessionMode 字段合规",
-                            orig_mode in VALID_SESSION_MODES))
-            checks.append(("SessionTimeoutMinutes 为正整数",
-                            isinstance(orig_timeout, int) and orig_timeout > 0))
+            if "session_mode" not in vnc_data.model_fields_set:
+                test.print_log("WARNING", "BMC 未提供 SessionMode 字段，跳过会话模式校验及切换")
+            else:
+                checks.append(("SessionMode 字段合规", orig_mode in VALID_SESSION_MODES))
+            valid_timeout = type(orig_timeout) is int and 1 <= orig_timeout <= 60
+            checks.append(("SessionTimeoutMinutes 为 1～60 的整数", valid_timeout))
             checks.append(("SSLEncryptionEnabled 为 bool",
                             isinstance(ssl_enabled, bool)))
             checks.append(("MaximumNumberOfSessions ≥ 1",
                             isinstance(max_sessions, int) and max_sessions >= 1))
 
             # ── 2. 修改 SessionTimeoutMinutes ────────────────────────────
+            if not valid_timeout:
+                raise ValueError(f"SessionTimeoutMinutes 无效，取消写入: {orig_timeout!r}")
             # 原值在 [1,55] 取 +5，否则取 -5，确保在合法范围 [1,60] 内
-            test_timeout = (orig_timeout + 5) if orig_timeout is not None and orig_timeout <= 55 else (orig_timeout - 5)
+            test_timeout = orig_timeout + 5 if orig_timeout <= 55 else orig_timeout - 5
             patch_ok = self._patch_vnc(test, vnc_uri, {"SessionTimeoutMinutes": test_timeout}, "修改超时")
             if patch_ok:
                 time.sleep(2)
                 vnc_after = self.client.get_vnc_service()
-                actual_timeout = getattr(vnc_after, "SessionTimeoutMinutes", None)
+                actual_timeout = vnc_after.session_timeout_minutes
                 timeout_ok = actual_timeout == test_timeout
                 checks.append((f"SessionTimeoutMinutes PATCH 生效（期望={test_timeout}, 实际={actual_timeout}）",
                                 timeout_ok))
@@ -127,7 +131,7 @@ class Managers022VncConfigTest(BmcTestBase):
                 if patch_ok:
                     time.sleep(2)
                     vnc_after = self.client.get_vnc_service()
-                    actual_mode = getattr(vnc_after, "SessionMode", None)
+                    actual_mode = vnc_after.session_mode
                     mode_ok = actual_mode == test_mode
                     checks.append((f"SessionMode PATCH 生效（期望={test_mode}, 实际={actual_mode}）",
                                     mode_ok))
@@ -138,8 +142,6 @@ class Managers022VncConfigTest(BmcTestBase):
                     }
                 else:
                     checks.append(("SessionMode PATCH 请求成功", False))
-            else:
-                test.print_log("WARNING", f"SessionMode 初始值 {orig_mode} 不在已知范围，跳过切换测试")
 
         except RedfishException as e:
             test.print_log("ERROR", f"Redfish 异常：{e}")
@@ -148,17 +150,17 @@ class Managers022VncConfigTest(BmcTestBase):
             traceback.print_exc()
         finally:
             # ── 4. 恢复原始配置 ───────────────────────────────────────────
-            if self.client and (orig_timeout is not None or orig_mode is not None):
-                restore_payload = {}
-                if orig_timeout is not None: restore_payload["SessionTimeoutMinutes"] = orig_timeout
-                if orig_mode    is not None: restore_payload["SessionMode"] = orig_mode
+            if self.client and valid_timeout:
+                restore_payload = {"SessionTimeoutMinutes": orig_timeout}
+                if orig_mode in VALID_SESSION_MODES:
+                    restore_payload["SessionMode"] = orig_mode
                 restore_ok = self._patch_vnc(test, vnc_uri, restore_payload, "恢复原始配置")
                 if restore_ok:
                     time.sleep(2)
                     try:
                         vnc_restored = self.client.get_vnc_service()
-                        t_ok = getattr(vnc_restored, "SessionTimeoutMinutes", None) == orig_timeout
-                        m_ok = getattr(vnc_restored, "SessionMode", None) == orig_mode
+                        t_ok = vnc_restored.session_timeout_minutes == orig_timeout
+                        m_ok = "SessionMode" not in restore_payload or vnc_restored.session_mode == orig_mode
                         restore_verified = t_ok and m_ok
                     except Exception:
                         restore_verified = False
