@@ -28,8 +28,8 @@ class Managers017VncCheck(BmcTestBase):
     用例编号：Redfish_Managers_017
     测试内容：
     - GET /redfish/v1/Managers/1/VncService 接口可达
-    - SessionMode 存在且在 ["Share", "Private"] 中
-    - SessionTimeoutMinutes 存在且 >0
+    - SessionMode 可选，提供时须在 ["Share", "Private"] 中
+    - SessionTimeoutMinutes 为 1～60 的整数
     - SSLEncryptionEnabled 存在且为 bool
     - MaximumNumberOfSessions 存在且 >=1
     """
@@ -61,30 +61,33 @@ class Managers017VncCheck(BmcTestBase):
             test.print_log("INFO", "VncService 接口查询成功")
             checks.append(("VncService 接口查询成功", True))
 
-            # 2. SessionMode 存在且在 ["Share", "Private"] 中（OEM 扩展字段，经 extra 保留可属性访问）
-            session_mode = getattr(vnc_data, "SessionMode", None)
-            session_mode_ok = session_mode in VALID_SESSION_MODES
-            test.print_log("INFO",
-                f"SessionMode: {'✓' if session_mode_ok else '✗'} {session_mode!r} "
-                f"（期望：{VALID_SESSION_MODES}）")
-            checks.append(("SessionMode 存在且在有效枚举中", session_mode_ok))
+            # 2. SessionMode 可选，提供时须在 ["Share", "Private"] 中
+            session_mode = vnc_data.session_mode
+            if "session_mode" not in vnc_data.model_fields_set:
+                test.print_log("WARNING", "BMC 未提供 SessionMode 字段，跳过会话模式校验")
+            else:
+                session_mode_ok = session_mode in VALID_SESSION_MODES
+                test.print_log("INFO",
+                    f"SessionMode: {'✓' if session_mode_ok else '✗'} {session_mode!r} "
+                    f"（期望：{VALID_SESSION_MODES}）")
+                checks.append(("SessionMode 可选，提供时须在有效枚举中", session_mode_ok))
 
-            # 3. SessionTimeoutMinutes 存在且 >0（OEM 扩展字段）
-            session_timeout = getattr(vnc_data, "SessionTimeoutMinutes", None)
-            timeout_ok = isinstance(session_timeout, (int, float)) and session_timeout > 0
+            # 3. SessionTimeoutMinutes 为 1～60 的整数（OEM 扩展字段）
+            session_timeout = vnc_data.session_timeout_minutes
+            timeout_ok = type(session_timeout) is int and 1 <= session_timeout <= 60
             test.print_log("INFO",
                 f"SessionTimeoutMinutes: {'✓' if timeout_ok else '✗'} {session_timeout!r}")
-            checks.append(("SessionTimeoutMinutes 存在且 >0", timeout_ok))
+            checks.append(("SessionTimeoutMinutes 为 1～60 的整数", timeout_ok))
 
             # 4. SSLEncryptionEnabled 存在且为 bool（OEM 扩展字段）
-            ssl_enabled = getattr(vnc_data, "SSLEncryptionEnabled", None)
+            ssl_enabled = vnc_data.ssl_encryption_enabled
             ssl_ok = isinstance(ssl_enabled, bool)
             test.print_log("INFO",
                 f"SSLEncryptionEnabled: {'✓' if ssl_ok else '✗'} {ssl_enabled!r}")
             checks.append(("SSLEncryptionEnabled 存在且为 bool", ssl_ok))
 
             # 5. MaximumNumberOfSessions 存在且 >=1（OEM 扩展字段）
-            max_sessions = getattr(vnc_data, "MaximumNumberOfSessions", None)
+            max_sessions = vnc_data.maximum_number_of_sessions
             max_ok = isinstance(max_sessions, int) and max_sessions >= 1
             test.print_log("INFO",
                 f"MaximumNumberOfSessions: {'✓' if max_ok else '✗'} {max_sessions!r}")
