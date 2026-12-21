@@ -15,6 +15,9 @@ Update:
   3. DiagnosticDataType 默认值由硬编码 "Manager" 改为 None（SDK 对 None 使用
      厂商默认值：OEM 可用时用 OEM，否则 Manager），避免部分厂商不接受
      "Manager" 类型导致标准接口被误判失败。
+2026/12/21: OEM 兜底改由 SDK 承担——标准步骤固定 oem_vendor="generic"（避免 OEM
+  成功被记成标准通过），定制步骤优先调用 SDK 的厂商 OEM 采集策略，SDK 未适配该
+  厂商时才回退到 conf 里的 Custom.Url 直发 POST。
 
 校验策略：
 
@@ -116,7 +119,10 @@ class LogDownloadTest(BmcTestBase):
 
     def _init_client(self):
         CommonFunction.print_log("INFO", f"连接 BMC：{self.BMC_IP}")
-        self.client = RedfishClient(self.BMC_IP, self.USERNAME, self.PASSWORD)
+        # 标准接口这一步必须固定用通用策略：SDK 默认会按厂商自动选择 OEM 采集策略，
+        # 不显式指定的话 OEM 采集成功会被记成"标准接口通过"，掩盖该 BMC 不合规的事实。
+        self.client = RedfishClient(self.BMC_IP, self.USERNAME, self.PASSWORD,
+                                    oem_vendor="generic")
 
     def _try_post(self, url, body, label):
         """POST 指定接口，返回 (success: bool, http_code_hint: str)"""
@@ -130,6 +136,36 @@ class LogDownloadTest(BmcTestBase):
             return False
         except Exception as e:
             CommonFunction.print_log("ERROR", f"[{label}] 未预期异常：{type(e).__name__}: {str(e)[:200]}")
+            return False
+
+    def _try_sdk_oem_collect(self) -> bool:
+        """交给 SDK 的厂商 OEM 采集策略：触发 → 轮询任务 → 下载并校验文件非空。
+
+        使用独立客户端且不指定 oem_vendor，由 SDK 自动识别厂商；标准接口那一步已
+        固定用通用策略，这里才真正验证 OEM 兜底能力。
+        """
+        output_path = os.path.join(self.LOG_DIR, "diagnostic_bundle_oem.tar")
+        CommonFunction.print_log("INFO", "[定制接口] 由 SDK 自动识别厂商并执行 OEM 一键日志采集")
+        try:
+            with RedfishClient(self.BMC_IP, self.USERNAME, self.PASSWORD) as oem_client:
+                saved_path = oem_client.collect_and_download_diagnostic_data(
+                    output_path=output_path,
+                    reuse_existing=False,
+                )
+            if not os.path.isfile(saved_path) or os.path.getsize(saved_path) == 0:
+                raise RuntimeError(f"下载的日志文件不存在或为空：{saved_path}")
+            CommonFunction.print_log(
+                "INFO",
+                f"[定制接口] SDK OEM 采集下载成功，文件={saved_path}，"
+                f"大小={os.path.getsize(saved_path)} bytes"
+            )
+            return True
+        except RedfishException as e:
+            CommonFunction.print_log("INFO", f"[定制接口] SDK OEM 采集失败：{str(e)[:200]}")
+            return False
+        except Exception as e:
+            CommonFunction.print_log(
+                "ERROR", f"[定制接口] 未预期异常：{type(e).__name__}: {str(e)[:200]}")
             return False
 
     # ── 测试主体 ───────────────────────────────────────────────────────────────
@@ -193,10 +229,10 @@ class LogDownloadTest(BmcTestBase):
                 f.write("standard_interface,FAIL\n")
 
             # ── Step 2：定制接口兜底 ────────────────────────────────────────
-            if not self.CUSTOM_ENABLED or not self.CUSTOM_URL:
+            if not self.CUSTOM_ENABLED:
                 CommonFunction.print_log(
                     "ERROR",
-                    "未配置厂商定制接口（Custom.Enabled=false 或 Custom.Url 为空），无法兜底，测试 FAIL"
+                    "未配置厂商定制接口（Custom.Enabled=false），无法兜底，测试 FAIL"
                 )
                 overall = "FAIL"
 
@@ -205,11 +241,19 @@ class LogDownloadTest(BmcTestBase):
                     "INFO",
                     f"Step 2：尝试厂商定制接口（{self.CUSTOM_COMMENT or self.CUSTOM_URL}）"
                 )
-                CommonFunction.print_log(
-                    "WARNING",
-                    f"redfish_python_sdk 暂未适配此厂商定制接口，当前绕过 SDK 直接调用，请推动 SDK 业务方跟进适配"
-                )
-                custom_ok = self._try_post(self.CUSTOM_URL, self.CUSTOM_BODY, "定制接口")
+                # 优先交给 SDK：厂商 OEM 采集策略已内置时，用例侧不再手工 POST；
+                # SDK 未适配该厂商（或采集失败）才回退到 conf 里的定制 URL。
+                custom_ok = self._try_sdk_oem_collect()
+                if not custom_ok and self.CUSTOM_URL:
+                    CommonFunction.print_log(
+                        "WARNING",
+                        "redfish_python_sdk 暂未适配此厂商定制接口，当前绕过 SDK 直接调用，"
+                        "请推动 SDK 业务方跟进适配"
+                    )
+                    custom_ok = self._try_post(self.CUSTOM_URL, self.CUSTOM_BODY, "定制接口")
+                elif not custom_ok:
+                    CommonFunction.print_log(
+                        "ERROR", "SDK OEM 采集失败，且未配置 Custom.Url 可供兜底")
 
                 if custom_ok:
                     CommonFunction.print_log(
