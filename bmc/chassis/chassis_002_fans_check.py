@@ -5,6 +5,7 @@ Date: 2026/04/21
 Usage: python3 bmc/chassis_002_fans_check.py -i <bmc_ip> -u <username> -p <password>
 Update:
 2026/04/21: 新增
+2026/12/25: get_fan() 返回无 legacy 字段的 modern Fan 时回退 get_thermal().fans；跳过 Status.State=Absent 的风扇与电源风扇（FanName/Name 含 PSU）
 
 校验策略：
   必要字段（为空/异常 → FAIL + ERROR，计入整体结果）：
@@ -62,6 +63,70 @@ class FansInfoCheck(BmcTestBase):
                 CommonFunction.print_log("DEBUG", "Redfish SDK 客户端已关闭")
             except Exception as e:
                 CommonFunction.print_log("WARNING", f"关闭 SDK 客户端时出错: {str(e)}")
+
+    @staticmethod
+    def _has_legacy_fan_fields(fan) -> bool:
+        return all(
+            hasattr(fan, attr)
+            for attr in ("member_id", "reading", "reading_units", "max_reading_range")
+        )
+
+    @staticmethod
+    def _fan_label(fan) -> str:
+        return (
+            getattr(fan, "member_id", None)
+            or getattr(fan, "id", None)
+            or getattr(fan, "name", None)
+            or getattr(fan, "FanName", None)
+            or getattr(fan, "odata_id", None)
+            or "unknown"
+        )
+
+    @staticmethod
+    def _is_psu_fan(fan) -> bool:
+        for value in (
+            getattr(fan, "FanName", None),
+            (getattr(fan, "model_extra", None) or {}).get("FanName"),
+            getattr(fan, "name", None),
+            getattr(fan, "id", None),
+        ):
+            if value and "psu" in str(value).lower():
+                return True
+        return False
+
+    def _get_fan_list(self):
+        """Prefer get_fan(), falling back to legacy Thermal.fans when needed."""
+        fan_list = []
+        try:
+            fan_list = self.client.get_fan()
+        except RedfishException as e:
+            CommonFunction.print_log(
+                "WARNING", f"get_fan() 获取失败：{str(e)}，尝试回退 get_thermal().fans"
+            )
+
+        if fan_list and all(self._has_legacy_fan_fields(f) for f in fan_list):
+            return fan_list
+
+        if fan_list:
+            CommonFunction.print_log(
+                "INFO", "get_fan() 返回的 Fan 对象不含 legacy 字段，尝试回退 get_thermal().fans"
+            )
+        else:
+            CommonFunction.print_log("INFO", "get_fan() 未返回风扇，尝试回退 get_thermal().fans")
+
+        try:
+            thermal = self.client.get_thermal()
+            legacy_fans = thermal.fans or []
+        except RedfishException as e:
+            CommonFunction.print_log("ERROR", f"回退 get_thermal().fans 获取失败：{str(e)}")
+            return fan_list
+
+        if legacy_fans:
+            CommonFunction.print_log(
+                "INFO", f"已从 Thermal.Fans 获取到 {len(legacy_fans)} 个风扇"
+            )
+            return legacy_fans
+        return fan_list
 
     # ── 单个风扇校验 ─────────────────────────────────────────────────────────
 
@@ -184,11 +249,7 @@ class FansInfoCheck(BmcTestBase):
 
     def fans_info_check(self) -> tuple:
         CommonFunction.print_log("INFO", "开始通过 SDK 获取 Chassis Fans 集合资源")
-        try:
-            fan_list = self.client.get_fan()
-        except RedfishException as e:
-            CommonFunction.print_log("ERROR", f"获取 Fans 集合失败：{str(e)}")
-            return "FAIL", []
+        fan_list = self._get_fan_list()
 
         if not fan_list:
             CommonFunction.print_log("ERROR", "Fans 集合为空（风扇数量为 0），检查失败")
@@ -197,9 +258,26 @@ class FansInfoCheck(BmcTestBase):
         CommonFunction.print_log("INFO", f"共获取到 {len(fan_list)} 个风扇，开始逐一校验")
         results, fan_info_list = [], []
         for fan in fan_list:
+            fan_label = self._fan_label(fan)
+            if self._is_psu_fan(fan):
+                fan_name = getattr(fan, "FanName", None) or getattr(fan, "name", None)
+                CommonFunction.print_log(
+                    "INFO", f"[Fan] {fan_label}：电源风扇（FanName={fan_name}），跳过"
+                )
+                continue
+            state = fan.status.state if fan.status else None
+            if state == "Absent":
+                CommonFunction.print_log(
+                    "INFO", f"[Fan] {fan_label}：Status.State=Absent（未安装风扇），跳过"
+                )
+                continue
             passed, fan_info = self._check_single_fan(fan)
             results.append(passed)
             fan_info_list.append(fan_info)
+
+        if not results:
+            CommonFunction.print_log("ERROR", "Fans 集合中没有已安装且可校验的风扇，检查失败")
+            return "FAIL", []
 
         final = "PASS" if all(results) else "FAIL"
         failed_cnt = sum(1 for r in results if not r)
