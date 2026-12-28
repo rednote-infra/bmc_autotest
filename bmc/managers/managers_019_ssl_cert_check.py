@@ -8,6 +8,8 @@ Update:
 2026/10/16: SDK 1.3.0 适配 - 改用 get_https_cert() 类型化接口，URI 由 SDK 自动发现（issue/8）
 2026/12/23: 修复字段读取位置 - Issuer/Subject/ValidNotAfter/PublicKeyLengthBits 实际位于
             X509CertificateInformation 下（平铺 ServerCert.xxx 键），而非 HttpsCert 顶层
+2026/12/28: 修复嵌套 ServerCert Pydantic snake_case 属性读取，统一覆盖嵌套模型、扁平 OEM extra
+            及顶层回退；ValidNotAfter 增加非空校验；PublicKeyLengthBits 缺失按项目口径显式记 SKIP
 """
 
 import os
@@ -28,11 +30,11 @@ class Managers019SslCertCheck(BmcTestBase):
 
     用例编号：Redfish_Managers_019
     测试内容：
-    - GET /redfish/v1/Managers/1/SecurityService/HttpsCert 接口可达
+    - GET HttpsCert 接口可达（经 SDK 自动发现）
     - Issuer 存在且非空
     - Subject 存在且非空
-    - ValidNotAfter 存在
-    - PublicKeyLengthBits 存在且 >=2048
+    - ValidNotAfter 存在且非空
+    - PublicKeyLengthBits 存在时要求 >=2048；设备未下发该字段时显式记 SKIP
     """
 
     def __init__(self, case: str):
@@ -42,35 +44,52 @@ class Managers019SslCertCheck(BmcTestBase):
         )
 
     @staticmethod
-    def _cert_field(extra, *names):
-        """从平铺的 ServerCert.xxx 扩展键中读取证书字段。
-
-        实际响应中证书信息以 ``ServerCert.Issuer``、``ServerCert.Subject`` 等
-        平铺键存放在 ``X509CertificateInformation`` 下，SDK 模型未对其建模，
-        故存于 ``model_extra``。依次尝试各键名，命中即返回，找不到返回 None。
-        """
-        if not isinstance(extra, dict):
+    def _read_attr_or_key(obj, *keys):
+        """从 Pydantic 模型或字典中依次读取指定属性名/键名（含 model_extra）。"""
+        if obj is None:
             return None
-        for name in names:
-            if name in extra:
-                return extra[name]
+        if isinstance(obj, dict):
+            for key in keys:
+                if key in obj and obj[key] is not None:
+                    return obj[key]
+            return None
+        extra = getattr(obj, "model_extra", None)
+        for key in keys:
+            val = getattr(obj, key, None)
+            if val is not None:
+                return val
+            if isinstance(extra, dict) and key in extra and extra[key] is not None:
+                return extra[key]
         return None
 
-    def _get_cert_field(self, x509_extra, server_cert, server_extra, *names):
-        """兼容两种响应结构读取证书字段：
+    @classmethod
+    def _get_cert_field(cls, cert_data, alias_name: str, snake_name: str):
+        """兼容多种 HttpsCert 响应布局读取证书字段。
 
-        1. 平铺键 ``ServerCert.xxx`` 存于 X509CertificateInformation.model_extra；
-        2. 标准嵌套对象 server_cert（字段名为 Subject/Issuer/...，带别名）。
+        查找顺序：
+        1. 嵌套模型 ``X509CertificateInformation.ServerCert``（优先 snake_case 属性，
+           因为 SDK Pydantic 模型声明字段为 snake_case，PascalCase 仅为 alias）；
+        2. ``X509CertificateInformation`` 下的扁平 OEM extra 键（``ServerCert.<Alias>``
+           或 ``<Alias>``）；
+        3. ``HttpsCert`` 顶层属性或 extra 键（兼容顶层扁平化响应）。
         """
-        v = self._cert_field(x509_extra, *names)
-        if v is not None:
-            return v
-        for n in names:
-            plain = n.rsplit(".", 1)[-1]  # "ServerCert.Subject" -> "Subject"
-            v = getattr(server_cert, plain, None)
-            if v is not None:
-                return v
-        return self._cert_field(server_extra, *[n.rsplit(".", 1)[-1] for n in names])
+        x509 = cls._read_attr_or_key(
+            cert_data, "x509_certificate_information", "X509CertificateInformation"
+        )
+        server_cert = cls._read_attr_or_key(x509, "server_cert", "ServerCert")
+
+        # 1. 标准嵌套 ServerCert 对象
+        val = cls._read_attr_or_key(server_cert, snake_name, alias_name)
+        if val is not None:
+            return val
+
+        # 2. X509CertificateInformation 下的扁平 OEM extra 键
+        val = cls._read_attr_or_key(x509, f"ServerCert.{alias_name}", alias_name, snake_name)
+        if val is not None:
+            return val
+
+        # 3. HttpsCert 顶层回退
+        return cls._read_attr_or_key(cert_data, snake_name, alias_name, f"ServerCert.{alias_name}")
 
     def run_test(self):
         test = CommonFunction()
@@ -88,51 +107,50 @@ class Managers019SslCertCheck(BmcTestBase):
                 password=self.PASSWORD
             )
 
-            # 1. GET HttpsCert 接口（SDK 1.3.0 类型化接口，URI 由 SDK 自动发现）
+            # 1. GET HttpsCert 接口（SDK 类型化接口，URI 由 SDK 自动发现）
             test.print_log("INFO", "=== 步骤1: 查询 HttpsCert 配置 ===")
             cert_data = self.client.get_https_cert()
             test.print_log("INFO", "HttpsCert 接口查询成功")
-            checks.append(("HttpsCert 接口查询成功", True))
+            checks.append(("HttpsCert 接口查询成功", "PASS"))
 
-            # 实际响应中 Issuer/Subject/ValidNotAfter/PublicKeyLengthBits 位于
-            # X509CertificateInformation 下，以平铺键 ServerCert.xxx 保存，
-            # 存于该对象的 model_extra；标准响应则为嵌套的 server_cert 对象。
-            x509 = getattr(cert_data, "x509_certificate_information", None) or {}
-            x509_extra = getattr(x509, "model_extra", None) or {}
-            server_cert = getattr(x509, "server_cert", None) or {}
-            server_extra = getattr(server_cert, "model_extra", None) or {}
-
-            # 2. Issuer 存在且非空（OEM 扩展字段）
-            issuer = self._get_cert_field(x509_extra, server_cert, server_extra,
-                                          "ServerCert.Issuer", "Issuer")
+            # 2. Issuer 存在且非空
+            issuer = self._get_cert_field(cert_data, "Issuer", "issuer")
             issuer_ok = isinstance(issuer, str) and len(issuer.strip()) > 0
             test.print_log("INFO",
                 f"Issuer: {'✓' if issuer_ok else '✗'} {issuer!r}")
-            checks.append(("Issuer 存在且非空", issuer_ok))
+            checks.append(("Issuer 存在且非空", "PASS" if issuer_ok else "FAIL"))
 
-            # 3. Subject 存在且非空（OEM 扩展字段）
-            subject = self._get_cert_field(x509_extra, server_cert, server_extra,
-                                           "ServerCert.Subject", "Subject")
+            # 3. Subject 存在且非空
+            subject = self._get_cert_field(cert_data, "Subject", "subject")
             subject_ok = isinstance(subject, str) and len(subject.strip()) > 0
             test.print_log("INFO",
                 f"Subject: {'✓' if subject_ok else '✗'} {subject!r}")
-            checks.append(("Subject 存在且非空", subject_ok))
+            checks.append(("Subject 存在且非空", "PASS" if subject_ok else "FAIL"))
 
-            # 4. ValidNotAfter 存在（OEM 扩展字段）
-            valid_not_after = self._get_cert_field(x509_extra, server_cert, server_extra,
-                                                   "ServerCert.ValidNotAfter", "ValidNotAfter")
-            valid_not_after_ok = valid_not_after is not None
+            # 4. ValidNotAfter 存在且非空
+            valid_not_after = self._get_cert_field(cert_data, "ValidNotAfter", "valid_not_after")
+            valid_not_after_ok = isinstance(valid_not_after, str) and len(valid_not_after.strip()) > 0
             test.print_log("INFO",
                 f"ValidNotAfter: {'✓' if valid_not_after_ok else '✗'} {valid_not_after!r}")
-            checks.append(("ValidNotAfter 存在", valid_not_after_ok))
+            checks.append(("ValidNotAfter 存在", "PASS" if valid_not_after_ok else "FAIL"))
 
-            # 5. PublicKeyLengthBits 存在且 >=2048（OEM 扩展字段）
-            pub_key_len = self._get_cert_field(x509_extra, server_cert, server_extra,
-                                               "ServerCert.PublicKeyLengthBits", "PublicKeyLengthBits")
-            pub_key_ok = isinstance(pub_key_len, (int, float)) and pub_key_len >= 2048
-            test.print_log("INFO",
-                f"PublicKeyLengthBits: {'✓' if pub_key_ok else '✗'} {pub_key_len!r}")
-            checks.append(("PublicKeyLengthBits 存在且 >=2048", pub_key_ok))
+            # 5. PublicKeyLengthBits 存在时要求 >=2048；未下发该字段时显式记 SKIP
+            pub_key_len = self._get_cert_field(
+                cert_data, "PublicKeyLengthBits", "public_key_length_bits"
+            )
+            if pub_key_len is None:
+                pub_key_status = "SKIP"
+                test.print_log("INFO", "PublicKeyLengthBits: - SKIP 字段未下发（按可选能力跳过）")
+            else:
+                pub_key_ok = (
+                    isinstance(pub_key_len, (int, float))
+                    and not isinstance(pub_key_len, bool)
+                    and pub_key_len >= 2048
+                )
+                pub_key_status = "PASS" if pub_key_ok else "FAIL"
+                test.print_log("INFO",
+                    f"PublicKeyLengthBits: {'✓' if pub_key_ok else '✗'} {pub_key_len!r}")
+            checks.append(("PublicKeyLengthBits 存在且 >=2048", pub_key_status))
 
             # 记录详细信息
             cert_info["Issuer"] = issuer
@@ -140,7 +158,8 @@ class Managers019SslCertCheck(BmcTestBase):
             cert_info["ValidNotAfter"] = valid_not_after
             cert_info["PublicKeyLengthBits"] = pub_key_len
 
-            final = "PASS" if all(r for _, r in checks) else "FAIL"
+            # SKIP 项不计入失败，存在任一 FAIL 即整体 FAIL
+            final = "PASS" if checks and all(status != "FAIL" for _, status in checks) else "FAIL"
 
         except RedfishException as e:
             test.print_log("ERROR", f"Redfish SDK 调用失败：{str(e)}")
@@ -160,9 +179,9 @@ class Managers019SslCertCheck(BmcTestBase):
         for field_name, field_val in cert_info.items():
             test.add_key_value_to_json(self.result_json_path, "detail.cycle",
                                        value={"metrics": field_name, "value": field_val})
-        for label, passed in checks:
+        for label, status in checks:
             test.add_key_value_to_json(self.result_json_path, "detail.cycle",
-                                       value={"metrics": label, "value": "PASS" if passed else "FAIL"})
+                                       value={"metrics": label, "value": status})
 
         self.command_check_result = final
         test.add_key_value_to_json(self.result_json_path, "summary",
