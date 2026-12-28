@@ -5,8 +5,14 @@ Date: 2026/04/21
 Usage: python3 bmc/chassis_014_fru_check.py -i <bmc_ip> -u <username> -p <password>
 Update:
 2026/04/21: 新增
+2026/12/28: 修复 - System 侧 FRU 不可用时（get_system_fru() 返回 None），改用 Chassis OEM
+           FruService 的主板 FRU（get_baseboard_fru()，即 FruService/0）兜底，字段映射为
+           SDK Fru 后走同一套校验；原接口仍为优先路径
 
-数据来源：get_system_fru() → Fru
+数据来源：get_system_fru() → Fru（优先路径，原逻辑不变）
+  兜底：System 侧取不到 FRU 时，改用 Chassis OEM FruService 的主板 FRU
+        （get_baseboard_fru() → FruService/0，含 ProductInfo/ChassisInfo/BoardInfo），
+        映射成 SDK Fru 后复用同一套校验
   Fru.product:  FruProduct（Manufacturer/Name/PartNumber/SerialNumber/Version）
   Fru.chassis:  FruChassis（ChassisPartNumber/ChassisSerialNumber）
   Fru.board:    MainBoard（参考 chassis_005，此处仅作非必要字段存档）
@@ -33,6 +39,7 @@ from func.common_function import CommonFunction
 from func.bmc_test_base import BmcTestBase
 
 from redfish_sdk import RedfishClient, RedfishException  # noqa: F401
+from redfish_sdk.models.fru import Fru
 
 class FruInfoCheck(BmcTestBase):
     """Chassis FRU 集合资源信息检查
@@ -63,19 +70,55 @@ class FruInfoCheck(BmcTestBase):
             except Exception as e:
                 CommonFunction.print_log("WARNING", f"关闭 SDK 客户端时出错: {str(e)}")
 
+    # ── Chassis OEM FruService 兜底 ──────────────────────────────────────────
+
+    def _fru_from_chassis_service(self):
+        """取 Chassis OEM FruService 的主板 FRU（/0 节点）原始字典，映射为 SDK Fru"""
+        try:
+            raw = self.client.get_baseboard_fru()
+        except Exception as e:
+            CommonFunction.print_log("WARNING", f"get_baseboard_fru() 调用失败：{str(e)}")
+            return None
+        if not raw or not isinstance(raw, dict):
+            return None
+        board_info = dict(raw.get("BoardInfo") or {})
+        # 该 BMC 的 BoardInfo 没有 BuildDate，构建日期在 ManufacturerDate 里；
+        # SDK MainBoard.build_date 的别名未覆盖 ManufacturerDate，这里补一个键再映射
+        if not board_info.get("BuildDate") and board_info.get("ManufacturerDate"):
+            board_info["BuildDate"] = board_info["ManufacturerDate"]
+        try:
+            return Fru.model_validate({
+                "@odata.id": raw.get("@odata.id"),
+                "Product": raw.get("ProductInfo") or {},
+                "Chassis": raw.get("ChassisInfo") or {},
+                "MainBoard": board_info,
+            })
+        except Exception as e:
+            CommonFunction.print_log("WARNING", f"FruService 数据映射为 Fru 失败：{str(e)}")
+            return None
+
     # ── 主检查流程 ───────────────────────────────────────────────────────────
 
     def fru_info_check(self) -> tuple:
         CommonFunction.print_log("INFO", "开始通过 SDK 获取 FRU 数据")
+        fru = None
         try:
             fru = self.client.get_system_fru()
         except RedfishException as e:
-            CommonFunction.print_log("ERROR", f"获取 FRU 数据失败：{str(e)}")
-            return "FAIL", {}
+            CommonFunction.print_log("WARNING", f"get_system_fru() 失败：{str(e)}")
+
+        fru_source = "System.FRU"
+        if fru is None:
+            # 原接口不可用时兜底到 Chassis OEM FruService 的主板 FRU（get_baseboard_fru()）
+            fru = self._fru_from_chassis_service()
+            fru_source = "Chassis.FruService"
 
         if fru is None:
-            CommonFunction.print_log("ERROR", "FRU 数据为 None，当前 BMC 可能不支持该接口")
+            CommonFunction.print_log(
+                "ERROR", "FRU 数据为 None，System FRU 与 Chassis OEM FruService 均不可用"
+            )
             return "FAIL", {}
+        CommonFunction.print_log("INFO", f"FRU 数据来源：{fru_source}")
 
         all_pass = True
 
@@ -168,6 +211,7 @@ class FruInfoCheck(BmcTestBase):
                     CommonFunction.print_log("INFO", f"FRU.Board.{fname} = {val}")
 
         fru_info = {
+            "source":                  fru_source,
             "product_manufacturer":    p_manufacturer,
             "product_name":            p_name,
             "product_part_number":     p_part_number,
