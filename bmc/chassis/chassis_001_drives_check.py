@@ -104,11 +104,16 @@ class DrivesInfoCheck(BmcTestBase):
             CommonFunction.print_log("INFO", f"[Drive] {drive_name}：Model = {drive.model}")
 
         # ── 2. Revision ─────────────────────────────────────────────────────
-        if not drive.revision or (isinstance(drive.revision, str) and drive.revision.strip() == ""):
+        revision = drive.revision
+        if not revision or (isinstance(revision, str) and revision.strip() == ""):
+            revision = getattr(drive, "FirmwareVersion", None) or (
+                getattr(drive, "model_extra", None) or {}
+            ).get("FirmwareVersion")
+        if not revision or (isinstance(revision, str) and revision.strip() == ""):
             CommonFunction.print_log("ERROR", f"[Drive] {drive_name}：Revision 为空或 None")
             all_pass = False
         else:
-            CommonFunction.print_log("INFO", f"[Drive] {drive_name}：Revision = {drive.revision}")
+            CommonFunction.print_log("INFO", f"[Drive] {drive_name}：Revision = {revision}")
 
         # ── 3. SerialNumber ─────────────────────────────────────────────────
         if not drive.serial_number or (isinstance(drive.serial_number, str) and drive.serial_number.strip() == ""):
@@ -304,7 +309,7 @@ class DrivesInfoCheck(BmcTestBase):
             "name":                drive_name,
             "manufacturer":        drive.manufacturer or "",
             "model":               drive.model or "",
-            "revision":            drive.revision or "",
+            "revision":            revision or "",
             "serial_number":       drive.serial_number or "",
             "protocol":            drive.protocol or "",
             "capacity_bytes":      drive.capacity_bytes,
