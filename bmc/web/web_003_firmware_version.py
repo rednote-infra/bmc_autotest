@@ -2,6 +2,7 @@
 """
 BMC Web固件版本查询（Web_003）
 2026/10/16: SDK 1.3.0 适配 - 硬编码 URI 改为 SDK/ServiceRoot 动态发现（issue/8）
+2026/12/28: 修复 - BIOS 组件增加 UEFI 别名兜底（原 Id 匹配优先，未命中时才用别名）
 RDSV_BMC_022 - BMC/BIOS/CPLD等固件版本
 
 Usage: python3 -m bmc.web_003_firmware_version -i <bmc_ip> -u <user> -p <pass>
@@ -39,13 +40,29 @@ class WebFirmwareVersion(BmcWebTestBase):
             all_pass = self._rec(steps, all_pass, 'firmware_members_exist', len(members) > 0, f'count={len(members)}')
             # 查每个成员
             found = {}
+            entries = []
             for m in members:
                 mcode, mbody = client.get(m.get('@odata.id',''))
                 if mcode == 200 and isinstance(mbody, dict):
+                    entries.append(mbody)
                     iid = mbody.get('Id',''); ver = mbody.get('Version','')
                     for comp in req_comps:
                         if comp.upper() in iid.upper() and comp not in found:
                             found[comp] = ver
+            # 兜底：部分 BMC 把 BIOS 固件条目命名为 UEFI（如 Id/Name=UEFI），
+            # 仅当原 Id 匹配未命中时才按别名再找一次（原逻辑优先）
+            alias_map = {'BIOS': ('UEFI',)}
+            for comp in req_comps:
+                if comp in found:
+                    continue
+                keys = alias_map.get(comp.upper(), ())
+                if not keys:
+                    continue
+                for body in entries:
+                    ident = (str(body.get('Id','')) + ' ' + str(body.get('Name',''))).upper()
+                    if any(k in ident for k in keys):
+                        found[comp] = body.get('Version','')
+                        break
             for comp in req_comps:
                 ok = comp in found
                 all_pass = self._rec(steps, all_pass, f'component_{comp}', ok,

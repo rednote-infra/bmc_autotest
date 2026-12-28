@@ -7,6 +7,8 @@ Update:
 2026/05/09: 新增，固件版本基本信息检查
 2026/05/09: 背板CPLD/EPLD改为必须项；适配各厂商背板 CPLD 命名差异；修复 JSON 写入
 2026/10/16: 去厂商化 - 匹配规则改为厂商无关关键字描述（issue/8）
+2026/12/28: 修复 - BIOS 组件匹配增加 uefi 别名（部分 BMC 把 BIOS 固件条目命名为 UEFI，
+           原 bios 匹配优先，未命中时由 uefi 兜底）
 
 数据来源：get_firmware_inventory() → List[FirmwareInventory]
   返回系统所有固件/软件组件版本（BMC、BIOS、CPLD/EPLD、NIC 等）
@@ -16,7 +18,7 @@ Update:
 
   必须存在且版本非空（找不到 → FAIL，找到但版本空 → FAIL）：
     BMC      - Name/Id 含 "bmc"
-    BIOS     - Name/Id 含 "bios"
+    BIOS     - Name/Id 含 "bios"；部分 BMC 命名为 UEFI（bios 未命中时按 uefi 兜底）
     主板CPLD - Name/Id 含 "cpld" 或 "epld"，且含 "mainboard"/"mb"/"main"/"managercard"
     背板CPLD - Name/Id 含 "cpld" 或 "epld"，且含 "backplane"/"bp"/"disk"/"hdd"/"front"
 
@@ -59,7 +61,8 @@ COMPONENT_RULES = [
     {
         "label":    "BIOS 固件版本",
         "required": True,
-        "match":    lambda s: "bios" in s,
+        # 原逻辑按 bios 匹配；部分 BMC 把 BIOS 固件条目命名为 UEFI（如 UEFI / atb249z-2.02）
+        "match":    lambda s: "bios" in s or "uefi" in s,
     },
     {
         "label":    "主板CPLD/EPLD版本",
