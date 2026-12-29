@@ -6,7 +6,7 @@
         "BMC_IP": "",
         "UserName": "",
         "PassWord": "",
-        "TimeoutSec": 10,
+        "TimeoutSec": 60,
         "TestUser": {
             "UserName": "webtest",
             "Password": "WebTest@2024",
