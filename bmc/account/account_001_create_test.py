@@ -5,6 +5,8 @@ Date: 2026/04/23
 Usage: python3 bmc/account_001_create_test.py -i <bmc_ip> -u <username> -p <password>
 Update:
 2026/04/23: 新增
+2026/12/29: 修复账号创建后 RoleId/Enabled 异步生效导致误判 FAIL —— Step 3 改为限时轮询
+           （ACCOUNT_FIELDS_TIMEOUT=45s、间隔 2s），字段生效后再按原断言校验
 
 校验策略：
   1. 获取当前账号列表（记录基准）
@@ -30,6 +32,10 @@ from func.bmc_test_base import BmcTestBase
 from redfish_sdk import RedfishClient, RedfishException
 from redfish_sdk.models import Account
 from func.bmc_account_function import delete_account_safe
+
+# BMC 账号创建后 RoleId/Enabled 异步生效（实测约 10~15s 才可读），Step 3 限时轮询等待
+ACCOUNT_FIELDS_TIMEOUT  = 45   # 等待字段生效的最长秒数
+ACCOUNT_FIELDS_INTERVAL = 2    # 轮询间隔（秒）
 
 class AccountCreateTest(BmcTestBase):
     """Account 创建测试
@@ -104,9 +110,20 @@ class AccountCreateTest(BmcTestBase):
             CommonFunction.print_log("INFO", f"账号创建成功：{created}")
 
             # Step 3：验证账号存在且字段正确
+            # BMC 账号创建后 RoleId/Enabled 异步生效，限时轮询直到字段生效或超时
             CommonFunction.print_log("INFO", "Step 3：验证账号存在及字段")
-            after = self.client.get_accounts()
-            found = next((a for a in after if a.user_name == self.TEST_ACCOUNT_USER), None)
+            deadline = time.time() + ACCOUNT_FIELDS_TIMEOUT
+            found = None
+            while True:
+                after = self.client.get_accounts()
+                found = next((a for a in after if a.user_name == self.TEST_ACCOUNT_USER), None)
+                if (found is not None
+                        and found.role_id == self.TEST_ACCOUNT_ROLE
+                        and found.enabled == self.TEST_ACCOUNT_ENABLED):
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(ACCOUNT_FIELDS_INTERVAL)
 
             if found is None:
                 CommonFunction.print_log("ERROR", f"账号 {self.TEST_ACCOUNT_USER} 创建后未在列表中找到")
