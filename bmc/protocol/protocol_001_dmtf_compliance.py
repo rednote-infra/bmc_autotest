@@ -4,6 +4,9 @@ Author: Fengmian
 Date: 2026/05/14
 Update:
 2026/10/16: SDK 1.3.0 适配 - 硬编码 URI 改为 SDK/ServiceRoot 动态发现（issue/8）
+2026/12/29: 修复 Chassis/1 的 PATCH 传空 JSON {} 被 BMC 先拒 400（EmptyJSON）、拿不到
+           If-Match 校验结果（428/412/204）—— 改用写回当前 IndicatorLED 的合法 no-op body；
+           403 项的 ReadOnly 账号改为限时轮询等待其异步生效（避免建完立刻用得到 401）
 Usage: python3 bmc/protocol_001_dmtf_compliance.py -i <bmc_ip> -u <username> -p <password>
 
 测试内容：DMTF Redfish 协议合规性检查（RDSV_BMC_147）
@@ -39,6 +42,7 @@ import os
 import base64
 import sys
 import ssl
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -56,6 +60,10 @@ from redfish_sdk import RedfishClient
 LEVEL_ERROR   = "ERROR"
 LEVEL_WARNING = "WARNING"
 LEVEL_INFO    = "INFO"
+
+# 新建 Account 异步生效（BMC 账号同步到 IPMI 用户槽位，实测约 5~15s 后才可登录）
+RO_ACCOUNT_READY_TIMEOUT  = 45   # 等待 ReadOnly 账号可用（Basic Auth GET 200）的最长秒数
+RO_ACCOUNT_READY_INTERVAL = 2    # 轮询间隔（秒）
 
 
 class Protocol001DmtfCompliance(BmcEventTestBase):
@@ -287,6 +295,17 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
                 etag = hdrs.get("etag") or ""
         return str(etag).strip()
 
+    def _chassis_patch_payload(self, token: str) -> dict:
+        """Chassis/1 的合法非空 PATCH body：写回当前 IndicatorLED（no-op）。
+
+        BMC 对空 JSON {} 直接返回 400（EmptyJSON），不会进入 If-Match 校验，
+        因此用可写属性写回原值来完成 If-Match / PATCH 成功性检查。
+        """
+        sc, body, _ = self._request("GET", self.chassis_uri, token=token)
+        if sc == 200 and isinstance(body, dict) and body.get("IndicatorLED"):
+            return {"IndicatorLED": body["IndicatorLED"]}
+        return {}
+
     # ─────────────────────────────────────────────────────
     # 检查结果记录
     # ─────────────────────────────────────────────────────
@@ -362,16 +381,22 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
             self._record(f"GET {label} 返回 @odata.etag", LEVEL_ERROR,
                          bool(etag), f"HTTP {sc}, etag={etag!r}")
 
+            # Chassis 对空 JSON {} 先报 400（EmptyJSON），改为写回当前 IndicatorLED（no-op）；
+            # 其它资源（Systems/1 接受空 JSON；且 IndicatorLED PATCH 会返回 202 Task）保持原行为
+            patch_body = ({"IndicatorLED": body["IndicatorLED"]}
+                          if uri == self.chassis_uri
+                          and isinstance(body, dict) and body.get("IndicatorLED") else {})
+
             # 2-2 不带 If-Match 直接 PATCH → 期望 428
-            sc_no_etag, _, _ = self._request("PATCH", uri, body={}, token=token)
+            sc_no_etag, _, _ = self._request("PATCH", uri, body=patch_body, token=token)
             self._record(f"PATCH {label} 不带 If-Match → 428", LEVEL_ERROR,
                          sc_no_etag == 428,
                          f"实际 HTTP {sc_no_etag}（期望 428）")
 
-            # 2-3 带正确 ETag PATCH 空 JSON → 期望 200/204
+            # 2-3 带正确 ETag PATCH → 期望 200/204
             if etag:
                 sc_with, _, _ = self._request(
-                    "PATCH", uri, body={}, token=token,
+                    "PATCH", uri, body=patch_body, token=token,
                     extra_headers={"If-Match": etag}
                 )
                 self._record(f"PATCH {label} 带正确 If-Match → 200/204", LEVEL_ERROR,
@@ -401,7 +426,7 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
                          False, "无法获取 @odata.etag / ETag 响应头，PATCH 跳过（ETag 未暴露）")
         else:
             sc_patch, _, _ = self._request(
-                "PATCH", self.chassis_uri, body={}, token=token,
+                "PATCH", self.chassis_uri, body=self._chassis_patch_payload(token), token=token,
                 extra_headers={"If-Match": etag}
             )
             self._record("PATCH 必须支持（200/204）", LEVEL_ERROR,
@@ -474,7 +499,8 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
                      sc_bad == 401, f"HTTP {sc_bad}（期望 401）")
 
         # 4-4 If-Match 必须支持（不带返回 428）
-        sc_428, _, _ = self._request("PATCH", self.chassis_uri, body={}, token=token)
+        sc_428, _, _ = self._request("PATCH", self.chassis_uri,
+                                     body=self._chassis_patch_payload(token), token=token)
         self._record("If-Match 必须支持（不带时 → 428）", LEVEL_ERROR,
                      sc_428 == 428, f"HTTP {sc_428}（期望 428）")
 
@@ -551,14 +577,17 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
         self._record("405 响应包含 Allow header（DMTF 通用）", LEVEL_WARNING,
                      bool(allow), f"Allow={allow!r}")
 
+        # 428/412 用合法非空 body（Chassis 拒绝空 JSON，写回当前 IndicatorLED 做 no-op）
+        chassis_patch_body = self._chassis_patch_payload(token)
+
         # 428（PATCH 不带 If-Match）
-        sc_428, _, _ = self._request("PATCH", self.chassis_uri, body={}, token=token)
+        sc_428, _, _ = self._request("PATCH", self.chassis_uri, body=chassis_patch_body, token=token)
         self._record("PATCH 不带 If-Match → 428", LEVEL_ERROR,
                      sc_428 == 428, f"HTTP {sc_428}")
 
         # 412（带 If-Match 但 ETag 值错误 → Precondition Failed）
         sc_412, _, _ = self._request(
-            "PATCH", self.chassis_uri, body={}, token=token,
+            "PATCH", self.chassis_uri, body=chassis_patch_body, token=token,
             extra_headers={"If-Match": '"invalid_etag_value_xyz_999"'}
         )
         self._record("PATCH 带错误 ETag → 412（Precondition Failed）", LEVEL_ERROR,
@@ -624,16 +653,20 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
         ro_loc = hdrs_create_ro.get("location", "")
         if sc_create_ro == 201:
             # 用 ReadOnly 账号 PATCH 受保护资源 → 期望 403
-            sc_403, _, _ = self._request(
-                "GET", self.chassis_uri,
-                basic_auth=(_ro_user, _ro_pass)
-            )
+            # 新建账号异步生效（实测约 5~15s 才可登录），限时轮询直到能 GET（超时后仍按 401 判）
+            deadline = time.time() + RO_ACCOUNT_READY_TIMEOUT
+            while True:
+                sc_403, body_ch_ro, _ = self._request(
+                    "GET", self.chassis_uri,
+                    basic_auth=(_ro_user, _ro_pass)
+                )
+                if sc_403 == 200 or time.time() >= deadline:
+                    break
+                time.sleep(RO_ACCOUNT_READY_INTERVAL)
             # 先确认 ReadOnly 账号能 GET（200）
             self._record("403 前置：ReadOnly 账号 GET Chassis → 200", LEVEL_INFO,
                          sc_403 == 200, f"HTTP {sc_403}")
             # ReadOnly 账号 PATCH → 期望 403
-            _, body_ch_ro, _ = self._request("GET", self.chassis_uri,
-                                              basic_auth=(_ro_user, _ro_pass))
             etag_ro = body_ch_ro.get("@odata.etag", "") if isinstance(body_ch_ro, dict) else ""
             sc_403p, _, _ = self._request(
                 "PATCH", self.chassis_uri, body={},
@@ -971,7 +1004,7 @@ class Protocol001DmtfCompliance(BmcEventTestBase):
             sc_patch_ok   = -1
         else:
             sc_patch_ok, patch_ok_body, _ = self._request(
-                "PATCH", self.chassis_uri, body={}, token=token,
+                "PATCH", self.chassis_uri, body=self._chassis_patch_payload(token), token=token,
                 extra_headers={"If-Match": etag_ch}
             )
             self._record("7-6 PATCH 成功 → 200 或 204", LEVEL_ERROR,
