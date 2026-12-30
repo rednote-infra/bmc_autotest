@@ -14,6 +14,9 @@ Update:
             序号最小的网口为专用口（Detect），其余为 Sharelink 口。
             原因：并非所有厂商都提供 Oem.Public.NCSIModeSelect 字段，仅靠该字段
             会把 Sharelink 口误判为专用口。单网口机型该口即为专用口。
+2026/12/30: 网口角色改按「过滤虚拟口 + BMC 管理 IP 所在网口 = 专用口」定位
+            （classify_eth_roles(interfaces, self.BMC_IP)）：原“序号最小”约定会把
+            bond0 等虚拟口误判为专用口（本机 eth1 才是专用口、eth0 为 Sharelink）
 
 数据来源：get_manager_ethernet_interfaces() → List[EthernetInterface]
 """
@@ -85,8 +88,8 @@ class Managers003EthernetInterfacesCheck(BmcTestBase):
             if not ok:
                 test.print_log("ERROR", "EthernetInterfaces 集合为空")
             else:
-                # 按约定定位网口角色：序号最小 = 专用口(Detect)，其余 = Sharelink
-                for iface, role in classify_eth_roles(interfaces):
+                # 定位网口角色：过滤虚拟口，按承载 BMC 管理 IP 的网口 = 专用口(Detect)
+                for iface, role in classify_eth_roles(interfaces, self.BMC_IP):
                     iface_id = iface.id or "iface_unknown"
                     is_sharelink = (role == ROLE_SHARELINK)
                     port_type = "Sharelink(NCSI)" if is_sharelink else "Detect"
