@@ -12,6 +12,9 @@ Update:
               - WarningThreshold < 耗时 <= HardTimeout：PASS 但记 WARNING（需人工关注）
               - 耗时 > HardTimeout：FAIL（才认为操作确实未生效）
             不同操作的默认阈值不同（On/Reset 较快，Cycle 涉及断电重开耗时更长）。
+2026/12/30: 修复 BMC 对“当前状态不支持”的 power 命令返回 0xCC（Command not supported in
+            present state）时误判 FAIL：执行前先记录电源状态，若执行 power on 报该错且
+            执行前已是 on，属已是目标态的正常语义，记 INFO 并按已达标继续
 
 IPMI 带外电源状态查看与操作测试（RDSV_BMC_182）
 
@@ -111,14 +114,12 @@ class IpmiPowerStatus(BmcTestBase):
         return "unknown"
 
     def _do_power_op(self, op: str) -> tuple:
-        """执行 chassis power <op>，返回 (success, stdout)"""
+        """执行 chassis power <op>，返回 (success, stdout, stderr, rc)"""
         rc, stdout, stderr = self._run_ipmi(["chassis", "power", op], self.QUERY_TIMEOUT)
         success = rc == 0 and "Chassis Power Control" in stdout
         if success:
             CommonFunction.print_log("INFO", f"chassis power {op} 成功：{stdout}")
-        else:
-            CommonFunction.print_log("ERROR", f"chassis power {op} 失败，rc={rc}，stdout={stdout}，stderr={stderr}")
-        return success, stdout
+        return success, stdout, stderr, rc
 
     def _wait_state_graded(self, expected: str, warn_threshold: int, hard_timeout: int) -> tuple:
         """持续轮询等待电源状态变为 expected，三级阈值判定（不在中间点截断）。
@@ -153,8 +154,23 @@ class IpmiPowerStatus(BmcTestBase):
             f"[Step {step}] 执行 power {op}，持续轮询验证状态（期望：{expected}，"
             f"达标线 {warn_threshold}s，硬超时 {hard_timeout}s）"
         )
-        op_ok, op_out = self._do_power_op(op)
+        # 保存执行前的电源状态：BMC 对“当前状态不支持”的命令返回 0xCC
+        # （Command not supported in present state），例如已是 on 再 power on
+        prev_state = self._get_power_status()
+        op_ok, op_out, op_err, op_rc = self._do_power_op(op)
+        if (not op_ok and op == "on" and prev_state == "on"
+                and "not supported in present state" in op_err.lower()):
+            # 已是目标态，BMC 拒绝重复 power on 属正常语义
+            CommonFunction.print_log(
+                "INFO",
+                f"[Step {step}] 执行前电源状态已是 on，BMC 返回 Command not supported in present "
+                f"state（已是目标态，命令被拒绝属正常语义），按已达标继续"
+            )
+            op_ok = True
+            op_out = "Chassis Power Control: Up/On（已是 on，命令被 BMC 拒绝）"
         if not op_ok:
+            CommonFunction.print_log(
+                "ERROR", f"chassis power {op} 失败，rc={op_rc}，stdout={op_out}，stderr={op_err}")
             return {
                 "step": step, "operation": op,
                 "expected_state": expected, "actual_state": "cmd_failed",
