@@ -7,6 +7,7 @@ Update:
 2026/05/08: 新增，BMC NTP 设置功能测试（OEM NtpService），验证 NTP 启用/禁用和服务器配置
 2026/05/09: 新增默认值校验（DefaultServiceEnabled=True、DefaultPreferredNtpServer=<ntp_server>）
 2026/10/16: SDK 1.3.0 适配 - 改用 get_ntp_service() 类型化接口，URI 由 SDK 自动发现（issue/8）
+2026/12/18: 修复 PATCH 未带 NtpMode 导致 400 ParameterError - 按当前资源回填 OEM 字段 NtpMode
 """
 
 import os
@@ -30,6 +31,17 @@ def _get_ntp_server(svc):
     标准等价字段为 PrimaryNtpServer。
     """
     return getattr(svc, "PreferredNtpServer", None) or svc.primary_ntp_server or ""
+
+
+def _get_ntp_mode(svc):
+    """读取 NTP 模式。
+
+    NtpMode 为 OEM 扩展字段（SDK NtpService 模型未声明），
+    经 extra="allow" 保留在 model_extra 中可直接属性访问；
+    部分 BMC（如 YLX 0.80.x）PATCH NtpService 时要求该字段非空，
+    缺失会返回 400 Base.1.0.0.ParameterError。资源未提供时返回空串。
+    """
+    return getattr(svc, "NtpMode", None) or ""
 
 
 # 测试用 NTP 服务器地址（可替换为实际可用的 NTP 服务器）
@@ -62,7 +74,15 @@ class Managers008NtpTest(BmcTestBase):
         return self.client.get_ntp_service()
 
     def _patch_ntp(self, svc, body):
-        """PATCH NTP 配置（URI 取自资源 @odata.id，不硬编码）"""
+        """PATCH NTP 配置（URI 取自资源 @odata.id，不硬编码）
+
+        启用 NTP 或修改 NTP 服务器时，按当前资源回填 OEM 字段 NtpMode：
+        BMC 要求该字段非空，缺失会返回 400 ParameterError；
+        仅禁用（ServiceEnabled=False 且不带服务器）不需要该字段。
+        """
+        ntp_mode = _get_ntp_mode(svc)
+        if ntp_mode and ("PreferredNtpServer" in body or body.get("ServiceEnabled") is True):
+            body = {**body, "NtpMode": ntp_mode}
         return self.client.patch(svc.odata_id, body)
 
     def run_test(self):
