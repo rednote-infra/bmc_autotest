@@ -163,16 +163,15 @@ def payload_of_model(model: Any) -> Dict[str, Any]:
 
 
 def download_sol_log(client: Any, svc: Any, source: str, output_path: Optional[str]):
-    """按 LogService 所在侧调用 SDK 的下载动作封装。
+    """调用 SDK 的统一日志下载入口 ``RedfishClient.download_log``。
 
-    传 ``@odata.id``（而不是 Id）以避免同 Id 多服务时 SDK 判为歧义；没有
-    ``@odata.id`` 时退回 Id。动作 target 由 SDK 从资源 ``Actions`` 块发现，
-    不做 URL 拼接。
+    SDK 统一入口直接接收 ``Log`` 资源（或其 ``@odata.id``），Systems / Managers
+    两侧不再需要分支；动作 target 由 SDK 从资源 ``Actions`` 块发现，不做 URL
+    拼接。直接传 ``Log`` 对象可省掉 SDK 内部重新查找 LogService 的往返请求。
+
+    ``source`` 仅保留给调用方兼容与日志用途，不再参与路由。
     """
-    log_ref = getattr(svc, "odata_id", None) or getattr(svc, "id", None)
-    if source == "Managers":
-        return client.download_manager_log(log_ref, output_path=output_path)
-    return client.download_system_log(log_ref, output_path=output_path)
+    return client.download_log(svc, output_path=output_path)
 
 
 # ---------------------------------------------------------------------------

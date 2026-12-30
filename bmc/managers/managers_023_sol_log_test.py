@@ -14,8 +14,8 @@ Update:
             OEM SOLSourceControlInfo，原实现在门控处 SKIP，ipmitool 根本没跑）：
             - 门控：OEM 配置存在，或标准 Systems|Managers/LogServices 中的 SOL 服务存在且
               ServiceEnabled=true / Status.State=Enabled，即继续；
-            - 采集① Redfish #LogService.DownloadLog（SDK download_system_log /
-              download_manager_log，target 由资源 Actions 块发现）：判 HTTP 200 + body 非空
+            - 采集① Redfish #LogService.DownloadLog（SDK 统一入口 client.download_log，
+              target 由资源 Actions 块发现）：判 HTTP 200 + body 非空
               + 去 ANSI 后可读行 > 1 且含时间戳行；
             - 采集② ipmitool sol activate 降级为"实时通道附加检查"：连接是否建立看会话横幅
               （不再用"输出字节数 > 0"——横幅本身就会满足它，实测 44/86 字节全是横幅与
@@ -30,6 +30,8 @@ Update:
             - 日志有效性：Redfish 导出内容非空即有效，行数/时间戳/可读比例仅记录明细；
             - ipmitool 连接：除会话横幅外，收到实时串口数据或会话保持到采集窗口也视为建立；
               未识别到连接时只记 WARNING，由"至少一条通道取得证据"兜底。
+2026/12/30: SDK 日志下载统一为 client.download_log(log, ...)（替代 download_system_log /
+            download_manager_log），直接传 Log 对象，Systems / Managers 两侧不再分支。
 
 测试内容：
   1. 发现 SOL 通道（OEM SOLSourceControlInfo / 标准 LogServices 中的 SOL）
