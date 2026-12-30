@@ -11,6 +11,10 @@ Update:
            业务要求：5min 内 IP ping 通，10min 内 Redfish 和 IPMI 接口恢复
 2026/10/16: SDK 1.3.0 适配 - 改用 reset_manager()（SDK 自动发现 Manager.Reset target，
            1.1.1 的 client.reset() 走 Systems 的问题已由 SDK 独立接口解决）（issue/8）
+2026/12/30: 修复 - #Manager.Reset 可能是异步的，命令返回后 BMC 并不立即重启，原来紧接着做
+           ping/Redfish 检查是在 BMC 掉线前读到的成功（假恢复），用例提前 PASS，
+           而 BMC 真正重启后影响 runner 后续用例（Connection refused/403）。
+           新增 _wait_down：先等 ping 不通确认 BMC 已进入重启，再做原有恢复检查
 """
 
 import os
@@ -30,6 +34,8 @@ PING_TIMEOUT = 300    # 业务要求：5min 内 IP ping 通（秒）
 REDFISH_TIMEOUT = 600 # 业务要求：10min 内 Redfish 恢复（秒）
 IPMI_TIMEOUT = 600    # 业务要求：10min 内 IPMI 接口恢复（秒）
 POLL_INTERVAL = 10    # 轮询间隔（秒）
+DOWN_TIMEOUT = 300    # 等待 BMC 真正进入重启（ping 不通）的超时（秒）
+DOWN_POLL_INTERVAL = 5  # 等待进入重启的 ping 轮询间隔（秒）
 
 class Managers007BmcReset(BmcTestBase):
     """BMC 冷/热重启功能测试
@@ -47,6 +53,29 @@ class Managers007BmcReset(BmcTestBase):
             case=case,
             config_path=os.path.join(os.getcwd(), "conf/bmc/managers/managers_007_bmc_reset.json"),
         )
+
+    def _wait_down(self, test: CommonFunction) -> tuple:
+        """等待 BMC 真正进入重启（ping 不通），返回 (success, elapsed_seconds)
+
+        #Manager.Reset 可能是异步的：命令返回 204 后 BMC 并不立即重启。若紧接着做
+        ping/Redfish 检查，会在 BMC 掉线前就读到成功（假恢复），用例提前 PASS，
+        而 BMC 真正重启后影响 runner 后续用例。
+        """
+        test.print_log("INFO", f"等待 BMC 进入重启（ping 不通，超时 {DOWN_TIMEOUT}s）...")
+        start_time = time.time()
+        while time.time() - start_time < DOWN_TIMEOUT:
+            ret = subprocess.call(
+                ["ping", "-c", "1", "-W", "2", self.BMC_IP],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            if ret != 0:
+                elapsed = int(time.time() - start_time)
+                test.print_log("INFO", f"BMC 已进入重启（ping 不通），耗时 {elapsed}s")
+                return True, elapsed
+            time.sleep(DOWN_POLL_INTERVAL)
+        elapsed = int(time.time() - start_time)
+        test.print_log("ERROR", f"BMC 在 {elapsed}s 内仍未进入重启（ping 一直通），Reset 可能未生效")
+        return False, elapsed
 
     def _wait_ping(self, test: CommonFunction) -> tuple:
         """等待 BMC IP ping 通，返回 (success, elapsed_seconds)"""
@@ -147,20 +176,26 @@ class Managers007BmcReset(BmcTestBase):
             reset_start = time.time()
             recovery_info = {}
 
-            # 4. 验证 5min 内 IP ping 通
+            # 4. 先等 BMC 真正进入重启（ping 不通），避免在 BMC 掉线前误判已恢复
+            down_ok, down_elapsed = self._wait_down(test)
+            checks.append((f"BMC 进入重启（ping 不通，要求≤{DOWN_TIMEOUT}s，实际{down_elapsed}s）", down_ok))
+            recovery_info["down_elapsed_s"] = down_elapsed
+            recovery_info["down_ok"] = down_ok
+
+            # 5. 验证 5min 内 IP ping 通
             ping_ok, ping_elapsed = self._wait_ping(test)
             checks.append((f"BMC IP ping 通（要求≤{PING_TIMEOUT}s，实际{ping_elapsed}s）", ping_ok))
             recovery_info["ping_elapsed_s"] = ping_elapsed
             recovery_info["ping_ok"] = ping_ok
 
-            # 5. 验证 10min 内 Redfish 恢复（用 get_manufacturer() 验证）
+            # 6. 验证 10min 内 Redfish 恢复（用 get_manufacturer() 验证）
             redfish_ok, redfish_elapsed, manufacturer = self._wait_redfish(test, reset_start)
             checks.append((f"Redfish 恢复（要求≤{REDFISH_TIMEOUT}s，实际{redfish_elapsed}s）", redfish_ok))
             recovery_info["redfish_elapsed_s"] = redfish_elapsed
             recovery_info["redfish_ok"] = redfish_ok
             recovery_info["manufacturer"] = manufacturer
 
-            # 6. 验证 10min 内 IPMI 恢复（ipmitool mc info）
+            # 7. 验证 10min 内 IPMI 恢复（ipmitool mc info）
             ipmi_ok, ipmi_elapsed, mc_info = self._wait_ipmi(test, reset_start)
             checks.append((f"IPMI 恢复（要求≤{IPMI_TIMEOUT}s，实际{ipmi_elapsed}s）", ipmi_ok))
             recovery_info["ipmi_elapsed_s"] = ipmi_elapsed
