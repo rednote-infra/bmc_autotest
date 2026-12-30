@@ -11,6 +11,9 @@ Update:
   序号最小的网口为专用口（Detect），其余为 Sharelink(NCSI) 口；无 Sharelink 口
   （单管理口机型）时本项不适用记 PASS。电源模式判定改为「均流（负载均衡）」。
   SDK 未暴露的 OEM 字段（如错峰上电）记 WARNING 待 SDK 适配。
+2026/12/30: 网口角色改按「过滤虚拟口 + BMC 管理 IP 所在网口 = 专用口」定位
+  （find_sharelink_ifaces/find_detect_ifaces 传入 self.BMC_IP）：原“序号最小”约定
+  会把 bond0 等虚拟口误判为专用口（本机 eth1 才是专用口、eth0 为 Sharelink）。
 
 测试内容：
   检查 BMC 出厂默认配置是否符合公司规范，包含以下检查项：
@@ -79,8 +82,8 @@ class Managers026DefaultConfigCheck(BmcTestBase):
         try:
             # SDK 1.3.0 类型化接口
             eths = self.client.get_manager_ethernet_interfaces()
-            # 按约定定位网口角色：序号最小 = 专用口(Detect)，其余 = Sharelink(NCSI) 口
-            sharelink = find_sharelink_ifaces(eths)
+            # 定位网口角色：过滤虚拟口，按承载 BMC 管理 IP 的网口 = 专用口(Detect)
+            sharelink = find_sharelink_ifaces(eths, self.BMC_IP)
             item["total_interfaces"] = len(eths)
             item["sharelink_ifaces"] = [getattr(i, "id", None) or getattr(i, "odata_id", "")
                                         for i in sharelink]
@@ -160,8 +163,8 @@ class Managers026DefaultConfigCheck(BmcTestBase):
         try:
             # SDK 1.3.0 类型化接口（1.1.1 pydantic 解析 bug 已修复）
             eths = self.client.get_manager_ethernet_interfaces()
-            # 仅取专用口（Detect）：序号最小的网口
-            detect = find_detect_ifaces(eths)
+            # 仅取专用口（Detect）：承载 BMC 管理 IP 的网口
+            detect = find_detect_ifaces(eths, self.BMC_IP)
             results = []
             for ei in detect:
                 for addr in (ei.ipv4_addresses or []):
