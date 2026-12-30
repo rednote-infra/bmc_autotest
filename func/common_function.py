@@ -86,10 +86,16 @@ class CommonFunction:
         :param path:  点分隔的嵌套路径，如 "summary" 或 "detail.cycle"
         :param key:   键名（None 表示向列表追加 value）
         :param value: 要写入的值"""
-        # 读取或初始化
+        # 读取或初始化（结果 JSON 统一按 UTF-8 读写：bmc_runner 用 encoding='utf-8' 读取，
+        # 若这里按平台默认编码（Windows 中文环境为 GBK）写入，中文检查项会变成乱码）
         if os.path.exists(file):
-            with open(file, "r") as f:
-                data = json.load(f)
+            try:
+                with open(file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except UnicodeDecodeError:
+                # 兼容历史遗留的本地编码结果文件（用例启动时会被重写为 "{}"）
+                with open(file, "r") as f:
+                    data = json.load(f)
         else:
             data = {}
             os.makedirs(os.path.dirname(file), exist_ok=True)
@@ -127,7 +133,7 @@ class CommonFunction:
                     raise TypeError(f"字段 '{last_key}' 不是字典类型")
                 current[last_key][key] = value
 
-        with open(file, 'w') as f:
+        with open(file, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
             self.print_log("DEBUG", f"数据已导入 {file} 中")
 
