@@ -63,8 +63,16 @@ class Managers024SnmpTrapTest(BmcTestBase):
             # SnmpServiceEnable/SnmpServicePort 为 OEM 扩展字段，经 extra 保留可属性访问
             svc_enabled  = getattr(snmp_data, "SnmpServiceEnable", None)
             svc_port     = getattr(snmp_data, "SnmpServicePort", None)
-            trap_notify  = snmp_data.snmp_trap_notification
-            trap_enabled = getattr(trap_notify, "snmpTrapEnable", None) if trap_notify else None
+            # 仅补齐缺失的协议字段，Trap 通知开关独立报告。
+            if svc_enabled is None or svc_port is None:
+                snmp = self.client.get_network_protocol().snmp
+                if snmp is not None:
+                    if svc_enabled is None:
+                        svc_enabled = snmp.protocol_enabled
+                    if svc_port is None:
+                        svc_port = snmp.port
+            trap_notify = snmp_data.snmp_trap_notification
+            trap_enabled = trap_notify.service_enabled if trap_notify else None
             trap_servers = (trap_notify.trap_server if trap_notify else None) or []
             trap_version = trap_notify.trap_version if trap_notify else None
 
@@ -104,7 +112,8 @@ class Managers024SnmpTrapTest(BmcTestBase):
                 first = active_servers[0]
                 member_id = getattr(first, "MemberId", None) or first.id or "1"
                 actions = getattr(snmp_data, "Actions", None) or {}
-                submit_action = actions.get("#SnmpService.SubmitTestEvent", {})
+                submit_action = (actions.get("#SubmitTestEvent") or
+                                 actions.get("#SnmpService.SubmitTestEvent", {}))
                 submit_target = submit_action.get("target", "") if isinstance(submit_action, dict) else ""
                 if not submit_target:
                     raise RedfishException("SnmpService 响应中无 #SnmpService.SubmitTestEvent target")
