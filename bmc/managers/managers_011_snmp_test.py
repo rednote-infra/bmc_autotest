@@ -22,15 +22,6 @@ from func.bmc_test_base import BmcTestBase
 
 from redfish_sdk import RedfishClient, RedfishException
 
-# OEM 字段访问哨兵：SDK 模型 extra="allow" 保留响应中的 OEM 原始字段，
-# 未出现的字段 getattr 返回哨兵，语义等价于 dict 的 key 存在性检查
-_MISSING = object()
-
-
-def _has(obj, field: str) -> bool:
-    """检查 SDK 模型实例上是否存在某字段（含 OEM extra 字段）"""
-    return getattr(obj, field, _MISSING) is not _MISSING
-
 
 class Managers011SnmpTest(BmcTestBase):
     """BMC SNMP 设置功能测试
@@ -68,30 +59,37 @@ class Managers011SnmpTest(BmcTestBase):
 
             # 1. 查询 SNMP 服务配置（SDK 1.3.0 类型化接口，URI 由 SDK 自动发现）
             snmp_data = self.client.get_snmp_service()
-            # 保留原报告字段，未提供 SnmpServiceEnable 时读取 Trap 服务开关。
             service_enabled = getattr(snmp_data, "SnmpServiceEnable", None)
             service_port = getattr(snmp_data, "SnmpServicePort", None)
+            # 仅补齐缺失的协议字段，Trap 通知开关独立报告。
+            if service_enabled is None or service_port is None:
+                snmp = self.client.get_network_protocol().snmp
+                if snmp is not None:
+                    if service_enabled is None:
+                        service_enabled = snmp.protocol_enabled
+                    if service_port is None:
+                        service_port = snmp.port
             trap_notif = snmp_data.snmp_trap_notification
-            if service_enabled is None and trap_notif is not None:
-                service_enabled = trap_notif.service_enabled
+            trap_enabled = trap_notif.service_enabled if trap_notif else None
             trap_servers = (trap_notif.trap_server if trap_notif else None) or []
             snmp_version = snmp_data.snmp_v3_enable
             actions = getattr(snmp_data, "Actions", None) or {}
 
             test.print_log("INFO", f"当前 SNMP: ServiceEnable={service_enabled}, Port={service_port}, "
-                           f"V3Enable={snmp_version}, TrapServers={len(trap_servers)}")
+                           f"TrapEnabled={trap_enabled}, V3Enable={snmp_version}, TrapServers={len(trap_servers)}")
             snmp_info["initial"] = {
                 "SnmpServiceEnable": service_enabled,
                 "SnmpServicePort": service_port,
                 "SnmpV3Enable": snmp_version,
+                "TrapEnabled": trap_enabled,
                 "TrapServerCount": len(trap_servers),
             }
             checks.append(("查询 SNMP 配置成功", True))
 
             # 2. 验证必要字段存在
-            required_fields = ["SnmpServiceEnable", "SnmpServicePort"]
-            for field in required_fields:
-                present = service_enabled is not None if field == "SnmpServiceEnable" else _has(snmp_data, field)
+            for field, value in (("SnmpServiceEnable", service_enabled),
+                                 ("SnmpServicePort", service_port)):
+                present = value is not None
                 test.print_log("INFO", f"  字段 {field}: {'存在' if present else '缺失'}")
                 checks.append((f"字段 {field} 存在", present))
 

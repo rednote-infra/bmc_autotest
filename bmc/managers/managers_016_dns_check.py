@@ -74,8 +74,13 @@ class Managers016DnsCheck(BmcTestBase):
                 if interface is None:
                     raise ValueError(f"未找到管理 IP {self.BMC_IP} 对应的网口")
                 test.print_log("INFO", f"DNS 配置来源: {interface.odata_id}")
-                if isinstance(interface.host_name, str):
-                    hostname_config = {"HostName": interface.host_name}
+                host_name = getattr(interface, "host_name", None)
+                hostname_config = {"HostName": host_name}
+
+                hostname_valid = isinstance(host_name, str) and bool(host_name.strip())
+                if not hostname_valid:
+                    test.print_log("ERROR", "管理网口 HostName 缺失、为空或类型错误")
+                checks.append(("管理网口 HostName 为非空字符串", hostname_valid))
                 dns_ip_config = {"NameServers": interface.name_servers}
             else:
                 test.print_log("INFO", "DnsService 接口查询成功")

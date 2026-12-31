@@ -10,6 +10,7 @@ Update:
 """
 
 import os
+from copy import deepcopy
 import sys
 import time
 import traceback
@@ -22,6 +23,64 @@ from func.bmc_test_base import BmcTestBase
 from redfish_sdk import RedfishClient, RedfishException
 
 
+_RELATED = ("ServerIdentitySource", "TransmissionProtocol", "AuthenticateMode", "AlarmSeverity",
+            "ServiceSyslogTag", "ServiceSyslogEnable")
+_SERVER_FIELDS = ("MemberId", "Enabled", "Address", "Port")
+
+
+def _address_error(exc):
+    if exc.status_code not in (400, 500):
+        return False
+    ami = "Ami.1.0.ServiceDisabled"
+    for info in [exc, *exc.extended_info]:
+        message = (info.message or "").strip().lower()
+        if message == "invalid server address error":
+            return True
+        if exc.code == ami or getattr(info, "message_id", None) == ami:
+            detail = f"{message} {getattr(info, 'resolution', '')}".lower()
+            if ("server address" in detail or "syslogservers" in detail and "address" in detail) and any(
+                word in detail for word in ("missing", "invalid", "required", "not configured", "empty")
+            ):
+                return True
+    return False
+
+
+def _patch_body(snapshot, payload):
+    # 部分 AMI 固件要求每次 PATCH 回显 GET 返回的身份来源。
+    identity = snapshot.get("ServerIdentitySource")
+    if isinstance(identity, str) and identity.strip():
+        return {**payload, "ServerIdentitySource": identity}
+    return payload
+
+
+def _servers(data):
+    """按 MemberId 比较，保留原始字段类型，不依赖数组顺序。"""
+    rows = data.get("SyslogServers")
+    if not isinstance(rows, list):
+        raise ValueError("SyslogServers 缺失或类型错误")
+    result = {}
+    for row in rows:
+        mid = row.get("MemberId")
+        if mid is None or not str(mid).strip() or str(mid) in result:
+            raise ValueError("SyslogServers 的 MemberId 缺失或重复")
+        result[str(mid)] = row
+    return result
+
+
+def _differences(before, after):
+    missing = object()
+    changed = [key for key in _RELATED if before.get(key, missing) != after.get(key, missing)]
+    old, new = _servers(before), _servers(after)
+    for mid in old.keys() | new.keys():
+        if mid not in old or mid not in new:
+            changed.append(f"SyslogServers[{mid}]")
+            continue
+        for key in old[mid].keys() | new[mid].keys():
+            if old[mid].get(key, missing) != new[mid].get(key, missing):
+                changed.append(f"SyslogServers[{mid}].{key}")
+    return sorted(changed)
+
+
 class Managers010SyslogTest(BmcTestBase):
     """BMC Syslog 配置功能测试
 
@@ -31,7 +90,7 @@ class Managers010SyslogTest(BmcTestBase):
     - 验证 SyslogServers 条目结构完整
     - 切换 ServiceEnabled（禁用→验证→启用→验证→恢复）
 
-    仅在单独启用请求失败时携带服务器 1 配置重试，并在结束时回写原配置。
+    仅在已知地址校验错误时借用未配置的服务器，结束时逐条恢复并回读核对。
     """
 
     def __init__(self, case: str):
@@ -39,6 +98,58 @@ class Managers010SyslogTest(BmcTestBase):
             case=case,
             config_path=os.path.join(os.getcwd(), "conf/bmc/managers/managers_010_syslog_test.json"),
         )
+
+    def _restore(self, test, uri, snapshot, restore_servers, checks, syslog_info):
+        def patch(label, payload):
+            try:
+                # 每次写入都会改变 ETag，逐条恢复前刷新 SDK 的 If-Match 缓存。
+                self.client.get_raw(uri)
+                self.client.patch(uri, _patch_body(snapshot, payload))
+                test.print_log("INFO", f"{label}请求成功")
+            except Exception as exc:
+                test.print_log("ERROR", f"{label}失败: {exc}")
+                checks.append((label, False))
+
+        if restore_servers:
+            patch("恢复前禁用 Syslog", {"ServiceEnabled": False})
+            try:
+                current = self.client.get_raw(uri)
+                current_servers = _servers(current)
+            except Exception as exc:
+                test.print_log("WARNING", f"恢复前无法读取配置，继续逐条恢复: {exc}")
+                current, current_servers = {}, {}
+
+            for mid, original in _servers(snapshot).items():
+                # LogType 在部分固件不可写，仅在发现变化时尝试恢复。
+                if original["Address"] is None or original["Port"] is None:
+                    # 未配置的 null 条目不回写，仍纳入最终完整回读比较。
+                    continue
+                row = {key: original[key] for key in _SERVER_FIELDS}
+                if ("LogType" in original and mid in current_servers
+                        and current_servers[mid].get("LogType") != original["LogType"]):
+                    row["LogType"] = original["LogType"]
+                patch(f"恢复 SyslogServer[{mid}]", {"ServiceEnabled": False, "SyslogServers": [row]})
+
+            related = {key: snapshot[key] for key in _RELATED
+                       if key != "ServerIdentitySource" and key in snapshot and key in current
+                       and snapshot[key] != current[key]}
+            if related:
+                patch("恢复 Syslog 关联配置", related)
+
+        original_enabled = snapshot["ServiceEnabled"]
+        patch("恢复 Syslog 服务开关", {"ServiceEnabled": original_enabled})
+        time.sleep(1)
+        restored = self.client.get_raw(uri)
+        enabled = restored.get("ServiceEnabled")
+        syslog_info["after_restore"] = {"ServiceEnabled": enabled}
+        checks.append(("Syslog ServiceEnabled 恢复验证", enabled is original_enabled))
+        changed = _differences(snapshot, restored)
+        if enabled is not original_enabled:
+            changed.append("ServiceEnabled")
+        test.print_log("ERROR" if changed else "INFO",
+                       f"Syslog 恢复后不一致字段: {changed}" if changed else "Syslog 配置恢复回读一致")
+        checks.append(("Syslog 完整配置恢复验证", not changed))
+
     def run_test(self):
         test = CommonFunction()
         test.print_log("INFO", f"测试用例名称：{self.TEST_NAME}，编号：{self.TEST_NUM}")
@@ -74,72 +185,73 @@ class Managers010SyslogTest(BmcTestBase):
                 port = srv.port
                 enabled = srv.enabled
                 test.print_log("INFO", f"  SyslogServer[{mid}]: Address={addr}, Port={port}, Enabled={enabled}")
-            checks.append(("SyslogServers 条目结构完整", all(
-                s.member_id is not None and s.address is not None and s.port is not None
-                for s in original_servers
-            )))
+                if enabled is False and (addr is None or port is None):
+                    test.print_log("WARNING", f"SyslogServer[{mid}] 未启用且地址或端口为空，不写入该条目")
 
-            # 部分 BMC 不支持通过 Redfish PATCH 修改 SyslogServers（如 LogType 字段校验 bug）
-            test.print_log("WARNING", "被测 BMC SyslogServers 配置为只读，跳过服务器地址写测试")
+            uri = syslog_data.odata_id
+            if not uri or original_enabled is None:
+                raise ValueError("Syslog URI 或原始开关缺失，取消写入")
+            test.print_log("WARNING", "[SDK-GAP] 使用原始 JSON 保留 MemberId 类型及完整服务器配置")
+            snapshot = deepcopy(self.client.get_raw(uri))
+            servers = _servers(snapshot)
+            valid = all(
+                all(key in row for key in _SERVER_FIELDS) and row["Enabled"] is not None
+                and (row["Enabled"] is False or (row["Address"] is not None and row["Port"] is not None))
+                for row in servers.values()
+            )
+            checks.append(("SyslogServers 条目结构完整", valid))
+            if (not valid or snapshot.get("ServiceEnabled") is not original_enabled
+                    or len(servers) != len(original_servers)):
+                raise ValueError("Syslog 原始配置不完整或已变化，取消写入")
 
-            # 3. 禁用 Syslog 服务
-            test.print_log("INFO", "禁用 Syslog 服务...")
+            restore_servers = False
             try:
-                self.client.patch(syslog_data.odata_id, {"ServiceEnabled": False})
+                # 3. 禁用 Syslog 服务
+                test.print_log("INFO", "禁用 Syslog 服务...")
+                self.client.patch(uri, _patch_body(snapshot, {"ServiceEnabled": False}))
                 time.sleep(2)
-                syslog_data = self.client.get_syslog_service()
-                disabled = syslog_data.service_enabled
+                disabled = self.client.get_syslog_service().service_enabled
                 test.print_log("INFO", f"验证禁用: ServiceEnabled={disabled}")
                 checks.append(("Syslog ServiceEnabled=False 验证", disabled is False))
                 syslog_info["after_disable"] = {"ServiceEnabled": disabled}
-            except RedfishException as e:
-                test.print_log("ERROR", f"Syslog 禁用失败: {str(e)}")
-                checks.append(("Syslog ServiceEnabled=False 验证", False))
+                if disabled is not False:
+                    raise ValueError("Syslog 禁用未生效，停止启用测试")
 
-            # 4. 启用 Syslog 服务
-            test.print_log("INFO", "启用 Syslog 服务...")
-            restore_payload = {"ServiceEnabled": original_enabled}
-            try:
+                # 4. 单独启用失败时只处理已确认的地址校验错误。
+                test.print_log("INFO", "启用 Syslog 服务...")
                 try:
-                    self.client.patch(syslog_data.odata_id, {"ServiceEnabled": True})
+                    self.client.patch(uri, _patch_body(snapshot, {"ServiceEnabled": True}))
                 except RedfishException as exc:
-                    test.print_log("INFO", f"单独启用 Syslog 失败，携带服务器 1 配置重试: {exc}")
-                    restore_payload["SyslogServers"] = [{
-                        "MemberId": "1",
-                        "Enabled": srv.enabled,
-                        "Address": srv.address,
-                        "Port": srv.port,
-                    } for srv in original_servers if str(srv.member_id) == "1"]
-                    self.client.patch(syslog_data.odata_id, {
+                    if not _address_error(exc):
+                        raise
+                    target = next((row for row in servers.values()
+                                   if row["Enabled"] is False and row["Address"] == ""
+                                   and row["Port"] is not None), None)
+                    if target is None:
+                        test.print_log("WARNING", "无空闲 Syslog 服务器，取消重试")
+                        raise
+                    mid = target["MemberId"]
+                    test.print_log("INFO", f"服务器地址校验失败，临时配置 SyslogServer[{mid}] 重试")
+                    # 请求报错也可能已部分生效，发送前登记恢复范围。
+                    restore_servers = True
+                    self.client.patch(uri, _patch_body(snapshot, {
                         "ServiceEnabled": True,
-                        "SyslogServers": [{
-                            "MemberId": "1",
-                            "Enabled": True,
-                            "Address": "192.0.2.1",
-                            "Port": 514,
-                        }],
-                    })
+                        "SyslogServers": [{"MemberId": mid, "Enabled": True,
+                                           "Address": "192.0.2.1", "Port": 514}],
+                    }))
                 time.sleep(2)
-                syslog_data = self.client.get_syslog_service()
-                enabled = syslog_data.service_enabled
+                active = self.client.get_raw(uri)
+                enabled = active.get("ServiceEnabled")
                 test.print_log("INFO", f"验证启用: ServiceEnabled={enabled}")
                 checks.append(("Syslog ServiceEnabled=True 验证", enabled is True))
-            except RedfishException as e:
-                test.print_log("ERROR", f"Syslog 启用失败: {str(e)}")
-                checks.append(("Syslog ServiceEnabled=True 验证", False))
-
-            # 5. 恢复原始配置
-            test.print_log("INFO", f"恢复原始 ServiceEnabled={original_enabled}...")
-            try:
-                self.client.patch(syslog_data.odata_id, restore_payload)
-                time.sleep(1)
-                syslog_data = self.client.get_syslog_service()
-                restored = syslog_data.service_enabled
-                checks.append(("Syslog ServiceEnabled 恢复验证", restored == original_enabled))
-                syslog_info["after_restore"] = {"ServiceEnabled": restored}
-            except RedfishException as e:
-                test.print_log("WARNING", f"Syslog 配置恢复失败: {str(e)}")
-                checks.append(("Syslog ServiceEnabled 恢复验证", False))
+                if restore_servers:
+                    others = _servers(active)
+                    unchanged = (others.keys() == servers.keys() and all(
+                        others[key] == row for key, row in servers.items() if key != str(mid)
+                    ))
+                    checks.append(("其他 Syslog 服务器配置未改变", unchanged))
+            finally:
+                self._restore(test, uri, snapshot, restore_servers, checks, syslog_info)
 
             final = "PASS" if all(r for _, r in checks) else "FAIL"
 
