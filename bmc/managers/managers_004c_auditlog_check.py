@@ -7,6 +7,7 @@ Usage: python3 bmc/managers_004c_auditlog_check.py -i <bmc_ip> -u <username> -p 
 Update:
 2026/04/27: 新增，BMC 审计日志服务检查（LogServices/AuditLog）
 2026/07/02: 改用 SDK v1.1.1 动态发现的 Log.entries.odata_id，消除硬编码路径
+2026/12/31: LogService Id 兼容别名，BMC 把审计日志服务命名为 Login
 """
 
 import os
@@ -23,6 +24,8 @@ from func.bmc_test_base import BmcTestBase
 from redfish_sdk import RedfishClient, RedfishException
 
 TARGET_LOG_ID = "AuditLog"
+# 兼容别名：部分 BMC 把审计日志服务命名为 Login（记录登录/登出等审计事件）
+TARGET_LOG_ID_ALIASES = ("Login",)
 
 class Managers004cAuditLogCheck(BmcTestBase):
     """BMC 审计日志服务检查
@@ -56,14 +59,16 @@ class Managers004cAuditLogCheck(BmcTestBase):
             )
 
             svcs = self.client.get_manager_log_services()
-            target = next((s for s in svcs if getattr(s, 'id', '') == TARGET_LOG_ID), None)
+            candidate_ids = (TARGET_LOG_ID,) + TARGET_LOG_ID_ALIASES
+            target = next((s for s in svcs if getattr(s, 'id', '') in candidate_ids), None)
 
             # 存在性检查（边界）
             ok = target is not None
             checks.append((f"LogService '{TARGET_LOG_ID}' 存在", ok))
             if not ok:
-                test.print_log("ERROR", f"未找到 LogService id='{TARGET_LOG_ID}'，已有：{[getattr(s,'id','') for s in svcs]}")
+                test.print_log("ERROR", f"未找到 LogService id={'/'.join(candidate_ids)}，已有：{[getattr(s,'id','') for s in svcs]}")
             else:
+                target_log_id = target.id
                 # service_enabled
                 enabled = getattr(target, 'service_enabled', None)
                 test.print_log("INFO", f"service_enabled: {enabled}")
@@ -92,12 +97,12 @@ class Managers004cAuditLogCheck(BmcTestBase):
                 # v1.1.1: 使用 Log.entries.odata_id 动态发现 Entries URL，不再硬编码路径
                 entries_url = target.entries.odata_id if target.entries else None
                 if not entries_url:
-                    test.print_log("ERROR", f"LogService '{TARGET_LOG_ID}' 无 Entries 链接")
+                    test.print_log("ERROR", f"LogService '{target_log_id}' 无 Entries 链接")
                     checks.append(("Entries 集合可访问", False))
                 else:
                     test.print_log("INFO", f"动态发现 Entries URL: {entries_url}")
                     # Use SDK get_manager_log_entries() to fetch expanded entries
-                    log_entries = self.client.get_manager_log_entries(TARGET_LOG_ID)
+                    log_entries = self.client.get_manager_log_entries(target_log_id)
                     entry_count = len(log_entries)
                     test.print_log("INFO", f"Entries 总数：{entry_count}")
 
